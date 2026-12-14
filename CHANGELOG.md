@@ -9,14 +9,14 @@ memory safety, UB-free status, Miri-clean status, site execution, calibrated
 precision/recall, or policy readiness, and it does not run witnesses, post
 comments, edit source, or block by default.
 
-## Unreleased
+## 0.6.0 - 2026-12-14
 
-Unreleased remains advisory static review evidence. It does not prove UB,
+0.6.0 remains advisory static review evidence. It does not prove UB,
 memory safety, UB-free status, Miri-clean status, site execution, calibrated
 precision/recall, or policy readiness, and it does not run witnesses, post
 comments, edit source, or block by default.
 
-Covers swarm main after the immutable 0.5.0 cutline (`f281130e`,
+Covers the reviewed work after the immutable 0.5.0 cutline (`f281130e`,
 pre-publish #2250); not in the published 0.5.0 crates.
 
 - Witness actionability: adverse-verdict cards stay open with verdict-aware
@@ -191,6 +191,22 @@ pre-publish #2250); not in the published 0.5.0 crates.
   [#2434](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2434),
   [#2435](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2435),
   [#2439](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2439))
+- Local review binds to exact source snapshots: staged content is read from the
+  Git index, unstaged changes compare against that index, untracked Rust files
+  are included in combined worktree review, and follow-up commands verify the
+  original change set. Complete scans distinguish deleted from ignored files.
+  ([#2446](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2446))
+- CLI and reports: report status and build identity are preserved in debug and
+  release, mixed GitHub summaries stay within the review budget, planned
+  comments respect the word limit and use each file/line at most once, and the
+  quickstart is reproducible with CLI results preserved in pipelines.
+  ([#2447](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2447),
+  [#2449](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2449),
+  [#2451](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2451),
+  [#2452](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2452))
+- Analysis requests reuse a bounded test-source inventory and build partial
+  reports only on demand, reducing repeated repository work.
+  ([#2445](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2445))
 
 ## 0.5.0 - 2026-09-17
 

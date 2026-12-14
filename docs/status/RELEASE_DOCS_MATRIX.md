@@ -21,11 +21,12 @@ a freeze or rerun its receipts.
 | Unavailable | Do not instruct users to acquire or depend on it. |
 | Deferred | Intentionally outside the current documented surface. |
 
-The 0.6 candidate has no frozen version; the draft cutline is the 0.6
-delivery inventory in
+The 0.6.0 candidate is prepared on source branch `release/0.6-candidate` from
+the history-preserving swarm import; it is unpublished and unqualified. The
+workbench delivery inventory remains
 [`UNSAFE-REVIEW-CUTLINE-2401.toml`](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401.toml)
-([summary](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401-SUMMARY.md),
-refreshed by PR #2419, still draft). The
+([summary](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401-SUMMARY.md)).
+The
 [superseded 1915 cutline snapshot](RELEASE_CUTLINE.md) and dependency ledger retain their own
 audited inputs; neither is repinned or frozen by this documentation snapshot.
 
