@@ -28,6 +28,17 @@ impl ContractEvidence {
             summary: summary.into(),
         }
     }
+
+    /// True for documentation-grade contract evidence: a nearby `# Safety`
+    /// section or `SAFETY:` / `Safety:` doc comment, as detected by
+    /// `analysis::evidence::contract_text` (summaries containing
+    /// "documentation"). A plain `// SAFETY:` line comment near the site is
+    /// contract evidence but NOT documentation, so it must not discharge
+    /// declaration-level obligations (target-feature, private-unsafe
+    /// caller-contract) that require an owner-facing contract.
+    pub(crate) fn is_documentation(&self) -> bool {
+        self.present && self.summary.contains("documentation")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +176,35 @@ mod tests {
         assert!(state_present.present);
         assert_eq!(state_present.state, "present");
         assert_eq!(state_present.summary, "guard proven");
+    }
+
+    #[test]
+    fn documentation_predicate_separates_doc_comments_from_line_comments() {
+        for summary in [
+            "Nearby `# Safety` documentation was detected",
+            "Nearby `SAFETY:` documentation was detected",
+            "Nearby `Safety:` documentation was detected",
+        ] {
+            assert!(
+                ContractEvidence::present(summary).is_documentation(),
+                "{summary}"
+            );
+        }
+        // Line comments are contract evidence but must not discharge
+        // declaration-level obligations; synthetic test summaries must not
+        // accidentally qualify either.
+        for summary in [
+            "Nearby `SAFETY:` comment was detected",
+            "Nearby `Safety:` comment was detected",
+            "documented contract",
+            "safety docs present",
+        ] {
+            assert!(
+                !ContractEvidence::present(summary).is_documentation(),
+                "{summary}"
+            );
+        }
+        assert!(!ContractEvidence::missing().is_documentation());
     }
 
     #[test]

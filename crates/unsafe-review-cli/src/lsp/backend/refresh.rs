@@ -121,6 +121,7 @@ impl Backend {
             .arg("diff")
             .arg(format!("{base}...HEAD"))
             .current_dir(root)
+            .stdin(std::process::Stdio::null())
             .output()
         {
             Ok(out) if out.status.success() => Some(DiffSource::Text(

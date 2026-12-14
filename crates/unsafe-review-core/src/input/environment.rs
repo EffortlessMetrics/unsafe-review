@@ -1038,7 +1038,13 @@ fn probe_rustc() -> (
     Option<String>,
     Option<String>,
 ) {
-    let output = Command::new("rustc").arg("-vV").output();
+    // Detached stdin: this probe runs inside analyses that may be embedded
+    // in long-lived hosts (LSP server) with an open stdin pipe; a child
+    // must never inherit it.
+    let output = Command::new("rustc")
+        .arg("-vV")
+        .stdin(std::process::Stdio::null())
+        .output();
     let Ok(output) = output else {
         return (
             None,
