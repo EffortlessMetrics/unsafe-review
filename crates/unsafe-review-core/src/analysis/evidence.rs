@@ -521,7 +521,8 @@ mod tests {
             "target-feature",
             "callers only execute this path on supported hardware",
         )];
-        let contract = ContractEvidence::present("Nearby `# Safety` documentation was detected");
+        let contract =
+            ContractEvidence::present_documentation("Nearby `# Safety` documentation was detected");
         let reach = ReachEvidence {
             state: "owner_reached".to_string(),
             summary: "reached".to_string(),
@@ -1547,7 +1548,9 @@ mod tests {
         let with_contract = obligation_evidence(
             &site,
             &obligations,
-            &ContractEvidence::present("Nearby `# Safety` documentation was detected"),
+            &ContractEvidence::present_documentation(
+                "Nearby `# Safety` documentation was detected",
+            ),
             &reach,
         );
         let without_contract =

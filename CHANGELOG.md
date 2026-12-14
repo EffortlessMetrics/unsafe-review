@@ -125,6 +125,7 @@ pre-publish #2250); not in the published 0.5.0 crates.
 - Evidence coverage: test-reach coverage now credits owner and external reach
   states, and a plain `SAFETY:` comment no longer discharges a documented
   target-feature contract.
+  ([#2455](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2455))
 - Receipt identity: witness receipts carry subject binding, execution terminal
   status and structured invocation identity, and `confirm` names the receipt
   discovery directory when `--out` bypasses it.

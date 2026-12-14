@@ -4,6 +4,12 @@ use super::SafetyObligation;
 pub struct ContractEvidence {
     pub present: bool,
     pub summary: String,
+    /// True only for documentation-grade evidence: a nearby `# Safety`
+    /// section or `SAFETY:` / `Safety:` doc comment, as detected by
+    /// `analysis::evidence::contract_text`. A plain `// SAFETY:` line comment
+    /// is contract evidence but NOT documentation, so it must not discharge
+    /// declaration-level obligations.
+    pub documentation: bool,
 }
 
 impl ContractEvidence {
@@ -12,6 +18,7 @@ impl ContractEvidence {
             present: false,
             summary: "No nearby `# Safety` docs or `SAFETY:` / `Safety:` comment detected"
                 .to_string(),
+            documentation: false,
         }
     }
 
@@ -19,6 +26,7 @@ impl ContractEvidence {
         Self {
             present: false,
             summary: summary.into(),
+            documentation: false,
         }
     }
 
@@ -26,18 +34,23 @@ impl ContractEvidence {
         Self {
             present: true,
             summary: summary.into(),
+            documentation: false,
         }
     }
 
-    /// True for documentation-grade contract evidence: a nearby `# Safety`
-    /// section or `SAFETY:` / `Safety:` doc comment, as detected by
-    /// `analysis::evidence::contract_text` (summaries containing
-    /// "documentation"). A plain `// SAFETY:` line comment near the site is
-    /// contract evidence but NOT documentation, so it must not discharge
-    /// declaration-level obligations (target-feature, private-unsafe
-    /// caller-contract) that require an owner-facing contract.
+    pub fn present_documentation(summary: impl Into<String>) -> Self {
+        Self {
+            present: true,
+            summary: summary.into(),
+            documentation: true,
+        }
+    }
+
+    /// True for documentation-grade contract evidence. Declaration-level
+    /// obligations (target-feature, private-unsafe caller-contract) require
+    /// an owner-facing contract; a nearby line comment is not one.
     pub(crate) fn is_documentation(&self) -> bool {
-        self.present && self.summary.contains("documentation")
+        self.present && self.documentation
     }
 }
 
@@ -180,31 +193,15 @@ mod tests {
 
     #[test]
     fn documentation_predicate_separates_doc_comments_from_line_comments() {
-        for summary in [
-            "Nearby `# Safety` documentation was detected",
-            "Nearby `SAFETY:` documentation was detected",
-            "Nearby `Safety:` documentation was detected",
-        ] {
-            assert!(
-                ContractEvidence::present(summary).is_documentation(),
-                "{summary}"
-            );
-        }
-        // Line comments are contract evidence but must not discharge
-        // declaration-level obligations; synthetic test summaries must not
-        // accidentally qualify either.
-        for summary in [
-            "Nearby `SAFETY:` comment was detected",
-            "Nearby `Safety:` comment was detected",
-            "documented contract",
-            "safety docs present",
-        ] {
-            assert!(
-                !ContractEvidence::present(summary).is_documentation(),
-                "{summary}"
-            );
-        }
+        // Documentation-grade evidence carries the flag regardless of the
+        // human-readable summary text; line comments never do, even when
+        // their wording mentions docs or safety.
+        assert!(ContractEvidence::present_documentation("doc").is_documentation());
+        assert!(!ContractEvidence::present("comment").is_documentation());
+        assert!(!ContractEvidence::present("documented contract").is_documentation());
+        assert!(!ContractEvidence::present("safety docs present").is_documentation());
         assert!(!ContractEvidence::missing().is_documentation());
+        assert!(!ContractEvidence::missing_with("missing docs").is_documentation());
     }
 
     #[test]
