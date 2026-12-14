@@ -1,0 +1,188 @@
+{
+  "schema": "unsafe-review/candidate-package-proof/v1",
+  "candidate_sha": "7f9fcf77972462b074a4df17986d2c611bbb218f",
+  "candidate_tree": "7f1807cc0ca7ca3943fd661b20b35ebef810853a",
+  "version": "0.6.0",
+  "package_versions": {
+    "unsafe-review-core": "0.6.0",
+    "unsafe-review-cli": "0.6.0",
+    "unsafe-review": "0.6.0"
+  },
+  "lockfile_sha256": "8f09d5a379aec28fdc700826d85731489cfb8eb5341d406e195aa52672841cfe",
+  "toolchain": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)"
+  },
+  "platform": {
+    "sys_platform": "win32",
+    "os_name": "nt",
+    "machine": "AMD64"
+  },
+  "dependency_resolution": {
+    "method": "cargo source replacement to a task-owned directory source outside the checkout",
+    "verification_only_remapping": true,
+    "repository_manifests_or_lockfile_modified": false,
+    "candidate_package_checksums_bound_to_published_archives": true,
+    "network_upload": false
+  },
+  "packages": [
+    {
+      "name": "unsafe-review-core",
+      "version": "0.6.0",
+      "file_count": 211,
+      "list_sha256": "173b7d711efe4b5b1cc4f75b7364bd5857c995a261929cc19810ea344f2ad4c3",
+      "content_sha256": "f0bf85aac3ac70c58cc307dbff9b39776028303cad74f0a225ec389745dc78f8",
+      "repo_content_sha256": "6bfa7c4e4f1fdf33aa1bf3b856fd468233904c7c700935d595e1127950ef5749",
+      "normalized_manifest_sha256": "2965aaa779d9e7e63c898ff009c014d0af74205e9f106eb4b396e6a644efe1be",
+      "archive_lock_sha256": "5d529567de15b71a22d9b9df8f0146086da81766003a1deb8b9c7fdb42267ded",
+      "dependencies": {},
+      "files_checked_against_source": 207,
+      "documentation_files": {
+        "README.md": true,
+        "LICENSE-APACHE": true,
+        "LICENSE-MIT": true
+      },
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "7f9fcf77972462b074a4df17986d2c611bbb218f"
+        },
+        "path_in_vcs": "crates/unsafe-review-core"
+      },
+      "archive_sha256": "c9f125b98294899931a78ddf4f78b38af947a0f4bcdf4d47cf1a0fa35ec6f6cb"
+    },
+    {
+      "name": "unsafe-review-cli",
+      "version": "0.6.0",
+      "file_count": 45,
+      "list_sha256": "4ee5fac1f42f2a3fd438f45a456c8b8ff19e032842ec46d63b5542caef6d1b6b",
+      "content_sha256": "3575a9638ff2428a6b38b36abae254e1fb775352cd9ef46f65506841e1a6424c",
+      "repo_content_sha256": "0c77fbcf3ffd92a75b4ff57c1cbb47f65946d9a9b55340ad18addc6e0960d5e9",
+      "normalized_manifest_sha256": "7cd1f5e654c424ba9efd57b9bd496a4ae523fc392e399e98eb72fd3983f22e12",
+      "archive_lock_sha256": "469214601772f10c3b7a2caa7ba2fb6cf91d5fbddbf72404198add2e68a7a227",
+      "dependencies": {
+        "unsafe-review-core": "0.6.0"
+      },
+      "files_checked_against_source": 41,
+      "documentation_files": {
+        "README.md": true,
+        "LICENSE-APACHE": true,
+        "LICENSE-MIT": true
+      },
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "7f9fcf77972462b074a4df17986d2c611bbb218f"
+        },
+        "path_in_vcs": "crates/unsafe-review-cli"
+      },
+      "archive_sha256": "6b8fecbcfa838590a2c18f8b0a6b02760a301bc3c08abd12f08266030c8facd1"
+    },
+    {
+      "name": "unsafe-review",
+      "version": "0.6.0",
+      "file_count": 12,
+      "list_sha256": "4714c2485883635b12a4c8b5e8edd6c83560eab279f786aeb7a4d35b494bd2f7",
+      "content_sha256": "2d78ab28a6bcdbc4edd08750b8fe05859d69c7b6c874003cc04f7c64069398da",
+      "repo_content_sha256": "9fae322a3554d27bf3f794896b2ce4646599fa15d42696f5a26ea6ba420242f5",
+      "normalized_manifest_sha256": "169f04cb674ecaba9058b768a709a43ec4b9991211c023ea1f7060b1b1679418",
+      "archive_lock_sha256": "aaedee6433f29ed11600c0b1fadc71ddec898eae601a346844e7599f911a1944",
+      "dependencies": {
+        "unsafe-review-cli": "0.6.0",
+        "unsafe-review-core": "0.6.0"
+      },
+      "files_checked_against_source": 8,
+      "documentation_files": {
+        "README.md": true,
+        "LICENSE-APACHE": true,
+        "LICENSE-MIT": true
+      },
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "7f9fcf77972462b074a4df17986d2c611bbb218f"
+        },
+        "path_in_vcs": "crates/unsafe-review"
+      },
+      "archive_sha256": "db852596b6bd9327171cd8ace46c9010574cf0faf836fd3072f76588ed8bd758"
+    }
+  ],
+  "test_only_fixture_staging": {
+    "fixtures": {
+      "file_count": 2624,
+      "sha256": "3cc04f54861ec7e6826461e829ccc53a7963ae5970f5e89ce1f09138f912fb87",
+      "purpose": "read-only copies outside checkout for packaged test-target fixture paths only; not package inputs or runtime dependencies"
+    },
+    "docs": {
+      "file_count": 415,
+      "sha256": "e243ed122b5d983c64af17b6a44bbeb2ec4da33d66c3d9bc3405c7d1e70749f2",
+      "purpose": "read-only copies outside checkout for packaged test-target fixture paths only; not package inputs or runtime dependencies"
+    },
+    "policy": {
+      "file_count": 27,
+      "sha256": "5755627e16f52256b44af27b8b8c1eaa59b425b28ae503301128ffc8494032c2",
+      "purpose": "read-only copies outside checkout for packaged test-target fixture paths only; not package inputs or runtime dependencies"
+    }
+  },
+  "extracted_source_checks": [
+    {
+      "crate": "unsafe-review-core",
+      "command": "cargo check --manifest-path <extracted>/Cargo.toml --locked --offline --lib --bins",
+      "exit": 0,
+      "lib_tests": {
+        "exit": 0,
+        "summaries": [
+          "test result: ok. 1234 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 40.71s"
+        ]
+      }
+    },
+    {
+      "crate": "unsafe-review-cli",
+      "command": "cargo check --manifest-path <extracted>/Cargo.toml --locked --offline --lib --bins",
+      "exit": 0,
+      "lib_tests": {
+        "exit": 0,
+        "summaries": [
+          "test result: ok. 275 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.50s"
+        ]
+      }
+    },
+    {
+      "crate": "unsafe-review",
+      "command": "cargo check --manifest-path <extracted>/Cargo.toml --locked --offline --lib --bins",
+      "exit": 0,
+      "lib_tests": {
+        "exit": 0,
+        "summaries": [
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        ]
+      }
+    }
+  ],
+  "install": {
+    "prefix_contains_space": true,
+    "executable_sha256": "1c67563bb98a7d62eb2cc35d5599cb9031086cf5d7e7e86205f2c4c11e95b235",
+    "observed_version": "unsafe-review 0.6.0",
+    "install_method": "cargo install --path <extracted-facade> --root <clean-prefix-with-space> --locked --offline --jobs 1",
+    "exit": 0
+  },
+  "negative_controls": [
+    {
+      "control": "deliberately mismatched core package version (0.5.0 vs 0.6.0)",
+      "expected": "fail",
+      "actual_exit": 101,
+      "result": "pass",
+      "error_class": "candidate package version no longer resolves"
+    },
+    {
+      "control": "deliberately tampered core package source without checksum update",
+      "expected": "fail",
+      "actual_exit": 101,
+      "result": "pass",
+      "error_class": "packaged source no longer matches approved checksum"
+    }
+  ],
+  "limitations": [
+    "No crates.io upload, tag, GitHub Release, or publication authorization was performed.",
+    "Packaged integration-test targets were not run from the extracted archives; library/bin compilation and packaged library unit tests ran with test-only copies of fixtures/, docs/, and policy/ staged outside the checkout.",
+    "Registry-resolution dry runs for CLI/facade necessarily wait for core/CLI visibility; local staged resolution is the pre-publication package build proof."
+  ],
+  "claim_boundary": "Proves the staged candidate package archives build, install, and reject deliberately mismatched package inputs on the named platform. Does not prove memory safety, UB-free status, Miri-clean status, site execution, calibrated precision/recall, or installed consumer compatibility by itself."
+}

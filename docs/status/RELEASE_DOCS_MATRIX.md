@@ -22,7 +22,10 @@ a freeze or rerun its receipts.
 | Deferred | Intentionally outside the current documented surface. |
 
 The 0.6.0 candidate is prepared on source branch `release/0.6-candidate` from
-the history-preserving swarm import; it is unpublished and unqualified. The
+the history-preserving swarm import; it remains unpublished and not
+independently reviewed or published. Bounded package and installed
+qualification evidence is recorded in
+[release preparation](../releases/0.6.0-release-preparation.md). The
 workbench delivery inventory remains
 [`UNSAFE-REVIEW-CUTLINE-2401.toml`](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401.toml)
 ([summary](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401-SUMMARY.md)).

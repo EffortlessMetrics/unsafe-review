@@ -1,0 +1,288 @@
+{
+  "schema": "unsafe-review/installed-candidate-qualification/v1",
+  "candidate_sha": "7f9fcf77972462b074a4df17986d2c611bbb218f",
+  "source_tree": "7f1807cc0ca7ca3943fd661b20b35ebef810853a",
+  "version": "0.6.0",
+  "lockfile_sha256": "8f09d5a379aec28fdc700826d85731489cfb8eb5341d406e195aa52672841cfe",
+  "package_proof_sha256": "27fac8fe6e4e398d117b0eb0752e635f315ade97bc519354295bd6eb09718408",
+  "installed_binary_sha256": "cf8f8701191f7a1952ec85e6252c20840332d7f4cbf447a7ab732fbbc538e992",
+  "toolchain": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)"
+  },
+  "platform": "linux",
+  "platform_machine": "x86_64",
+  "execution_class": "staged_package_archive_clean_prefix",
+  "installation_receipt_sha256": "32bd6cd005ada410a28be5b900e89ae9e008adab2e38e1731973976ff86d4620",
+  "consumer_probe_receipt_sha256": "3533f8da73f109fd37facf4fb78c2d11116c3cc23d9f14e066b72218ee075abf",
+  "lsp_probe_receipt_sha256": "20c1f4e91c1f4a805c9fd14f326511d413b9a4fb21a35ac2bfecf46ec785fe29",
+  "fixture_bundle": {
+    "cards_sha256": "7bbbd912ad0febe5a1a74f93e44281f46eea303a20e0c16b292a1378073f00ed",
+    "lsp_sha256": "a0d22a19843277718ca559a5d5dd47d28fcd530b1f0e3fffa454a1734f5b5960",
+    "tokmd_packets_sha256": "7b5e9a9fdbcd905f4d32ee424b1be465d8eeae30ec899a1389e6fdba56ded1e7",
+    "gate_sha256": "dbdb3aed188ab4fc1a27aa5d44e78ef4552c549b34a9decf3fa44fc119702580"
+  },
+  "consumer_evidence": {
+    "ub_review_shape": {
+      "gate_sha256": "dbdb3aed188ab4fc1a27aa5d44e78ef4552c549b34a9decf3fa44fc119702580",
+      "comment_plan_sha256": "48ec82869a9e33246da8c4ebccad02b0bf3d92c50d318e1172880c7dc3d4ba60",
+      "card_id": "UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1",
+      "operation_family": "raw_pointer_read",
+      "trust_boundary_preserved": true
+    },
+    "tokmd": {
+      "version_output": "tokmd 1.15.0",
+      "presets": {
+        "bun-ub-handoff": {
+          "output_sha256": "780b156766469e18d4fcebd4e19356eeef8bc863ce2fb4762f21f485aaa08cb7",
+          "bytes": 293
+        },
+        "bun-ub-pr-body": {
+          "output_sha256": "6c31662642e4130cc8e358dc3ffd4225b19f1f4c852dfeb429a5dfb745246ce2",
+          "bytes": 290
+        },
+        "bun-ub-ledger-note": {
+          "output_sha256": "7fdf9ee93a7bb6dbffda6d94477a15aa513ee76943cf2cf94e4593d922002b80",
+          "bytes": 297
+        },
+        "bun-ub-review-map": {
+          "output_sha256": "34786c860de9881463af3c82a6fbc9a606f1c06c86a1a0d1c0a359025b543091",
+          "bytes": 516
+        },
+        "bun-ub-next-pick": {
+          "output_sha256": "dacc329bd9ca9646d8d993979afbfcfa60be36aff3d164b7101fca5649610011",
+          "bytes": 289
+        }
+      }
+    },
+    "saved_editor": {
+      "parser_sha256": "0f56640ca2811e053c8ff969667877bfe9a31da6d493408361a727ef709f2abd",
+      "stdout": "{\"ok\":true,\"warnings\":0,\"diagnostics\":1,\"hovers\":1,\"code_actions\":4,\"card_id\":\"UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1\"}"
+    }
+  },
+  "rows": [
+    {
+      "row": "space-in-install-prefix:selected-binary",
+      "result": "pass",
+      "exit": 0,
+      "detail": "exact path with spaces"
+    },
+    {
+      "row": "identity",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review 0.6.0"
+    },
+    {
+      "row": "help:doctor",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review doctor: check the repository setup"
+    },
+    {
+      "row": "help:pr",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review first-pr: write a full advisory PR artifact bundle"
+    },
+    {
+      "row": "help:repo",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review repo: advisory unsafe contract review for a whole Rust repo"
+    },
+    {
+      "row": "help:context",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review context: emit an LLM-ready context packet for a card or file range"
+    },
+    {
+      "row": "help:lsp",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review lsp: start the Language Server Protocol server"
+    },
+    {
+      "row": "help:init",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review init: preview a guided repository adoption proposal"
+    },
+    {
+      "row": "help:pr-setup",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review pr-setup: print read-only external GitHub PR setup commands"
+    },
+    {
+      "row": "init:exit",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "init:json-parse",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "init:no-mutation",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "init:no-tracked-writes",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "bundle:exit",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "bundle:verifier",
+      "result": "pass",
+      "exit": 0,
+      "detail": "check-first-pr-artifacts: ok (/home/steven/installed-qual-linux-final/rebind-bundle)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s\n     Running `target/debug/xtask check-first-pr-artifacts /home/steven/installed-qual-linux-final/rebind-bundle`\n"
+    },
+    {
+      "row": "fail:invalid-flag",
+      "result": "pass",
+      "exit": 0,
+      "detail": "observed_exit=2"
+    },
+    {
+      "row": "fail:malformed-diff",
+      "result": "pass",
+      "exit": 0,
+      "detail": "observed_exit=2"
+    },
+    {
+      "row": "identity:manifest-executable-version",
+      "result": "pass",
+      "exit": 0,
+      "detail": "unsafe-review 0.6.0"
+    },
+    {
+      "row": "identity:source-sha",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "identity:package-versions",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "consumer-probe:result",
+      "result": "pass",
+      "exit": 0,
+      "detail": "{\"rows\": 21, \"status\": \"qualified_for_exercised_cases\", \"stop_reason\": null}"
+    },
+    {
+      "row": "installed-lsp-agent-loop",
+      "result": "pass",
+      "exit": 0,
+      "detail": "{\"rows\": 9, \"result\": \"pass\", \"stop_reason\": null}"
+    },
+    {
+      "row": "fixture-pr-bundle",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "fixture-pr-verifier",
+      "result": "pass",
+      "exit": 0,
+      "detail": "xture-bundle)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n     Running `target/debug/xtask check-first-pr-artifacts /home/steven/installed-qual-linux-final/fixture-bundle`\n"
+    },
+    {
+      "row": "saved-editor-bundle-present",
+      "result": "pass",
+      "exit": 0,
+      "detail": "a0d22a19843277718ca559a5d5dd47d28fcd530b1f0e3fffa454a1734f5b5960"
+    },
+    {
+      "row": "consumer-ub-review-shape",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "consumer-tokmd-version",
+      "result": "pass",
+      "exit": 0,
+      "detail": "tokmd 1.15.0"
+    },
+    {
+      "row": "consumer-tokmd-bun-ub-handoff",
+      "result": "pass",
+      "exit": 0,
+      "detail": "293"
+    },
+    {
+      "row": "consumer-tokmd-bun-ub-pr-body",
+      "result": "pass",
+      "exit": 0,
+      "detail": "290"
+    },
+    {
+      "row": "consumer-tokmd-bun-ub-ledger-note",
+      "result": "pass",
+      "exit": 0,
+      "detail": "297"
+    },
+    {
+      "row": "consumer-tokmd-bun-ub-review-map",
+      "result": "pass",
+      "exit": 0,
+      "detail": "516"
+    },
+    {
+      "row": "consumer-tokmd-bun-ub-next-pick",
+      "result": "pass",
+      "exit": 0,
+      "detail": "289"
+    },
+    {
+      "row": "consumer-saved-editor-parse",
+      "result": "pass",
+      "exit": 0,
+      "detail": "{\"ok\":true,\"warnings\":0,\"diagnostics\":1,\"hovers\":1,\"code_actions\":4,\"card_id\":\"UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1\"}"
+    },
+    {
+      "row": "confirm:dry-run-preview",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    },
+    {
+      "row": "policy:explicit-exit",
+      "result": "pass",
+      "exit": 0,
+      "detail": "observed_exit=1"
+    },
+    {
+      "row": "repo:list-files",
+      "result": "pass",
+      "exit": 0,
+      "detail": ""
+    }
+  ],
+  "result": "pass",
+  "limitations": [
+    "Installed staged candidate package set on the named OS/toolchain; not a crates.io registry install and not a broad platform claim.",
+    "Bounded rows executed: installation/first-use/preview/PR bundle+verifier/failure exits/confirm dry-run/LSP-agent loop/selected consumer ingestion. Deep controlled-child confirmation outcome matrices, capped or timed-out scan matrices, and provider/model-assisted runs were not executed in this slice.",
+    "tokmd/ub-review/editor consumer rows cover the named pinned revisions and selected candidate bundle; they do not establish universal consumer compatibility.",
+    "No safety, UB-free status, Miri-clean status, site-execution, or calibrated-accuracy claim."
+  ]
+}

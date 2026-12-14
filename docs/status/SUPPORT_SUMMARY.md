@@ -57,9 +57,11 @@ The last public release is `v0.5.0` (2026-09-17), recorded in the
 [source publication sync handoff](../handoffs/2026-09-18-source-0.5.0-publication-sync.md).
 The prior 0.4.0 release closed out in [RELEASE_CLOSEOUT.md](RELEASE_CLOSEOUT.md).
 The 0.6.0 candidate is prepared on source branch `release/0.6-candidate` from
-the history-preserving swarm import. It is unpublished and unqualified: do not
-read the candidate or newer Swarm main work as public availability or
-qualification.
+the history-preserving swarm import. It remains unpublished and not
+independently reviewed or published; bounded package and installed
+qualification evidence for 0.6.0 is recorded in
+[release preparation](../releases/0.6.0-release-preparation.md). Do not read
+the candidate or newer Swarm main work as public availability.
 
 The public `v0.5.0` first-use path is install → `doctor` → `pr` → reviewer
 summary → `explain`/`context` or human review → named external verification.

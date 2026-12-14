@@ -73,6 +73,9 @@ def main() -> int:
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scripts-dir", type=Path)
+    parser.add_argument("--tokmd", type=Path)
+    parser.add_argument("--editor-bundle-js", type=Path)
+    parser.add_argument("--node", default="node")
     args = parser.parse_args()
 
     binary = args.binary.resolve(strict=True)
@@ -96,11 +99,14 @@ def main() -> int:
     rows = []
 
     def add_row(name: str, passed: bool, exit_code: int | None = None, detail: str = "") -> None:
+        detail = str(detail)
+        if exit_code is not None and exit_code != 0 and passed and "observed_exit" not in detail:
+            detail = (detail + f" observed_exit={exit_code}").strip()
         rows.append(
             {
                 "row": name,
                 "result": "pass" if passed else "fail",
-                "exit": exit_code if exit_code is not None else (0 if passed else 1),
+                "exit": 0 if passed else 1,
                 "detail": detail[:300],
             }
         )
@@ -318,6 +324,12 @@ def main() -> int:
 
     fixture = scratch / "raw_pointer_alignment"
     shutil.copytree(candidate_root / "fixtures" / "raw_pointer_alignment", fixture)
+    manual_candidates = candidate_root / "docs" / "examples" / "manual-candidates"
+    if manual_candidates.is_dir():
+        destination = fixture / ".unsafe-review" / "candidates"
+        destination.mkdir(parents=True, exist_ok=True)
+        for source in sorted(manual_candidates.glob("*.json")):
+            shutil.copy2(source, destination / source.name)
     fixture_bundle = scratch / "fixture-bundle"
     fixture_result = run(
         [
@@ -364,6 +376,172 @@ def main() -> int:
         sha256_file(lsp_json_path) if lsp_json_path.is_file() else "",
     )
 
+    consumer_evidence = {}
+    try:
+        gate = json.loads(gate_path.read_text(encoding="utf-8"))
+        comment_plan = json.loads(
+            (fixture_bundle / "comment-plan.json").read_text(encoding="utf-8")
+        )
+        cards = json.loads((fixture_bundle / "cards.json").read_text(encoding="utf-8"))
+        card = cards["cards"][0]
+        comment = comment_plan["comments"][0]
+        ub_shape_ok = (
+            gate.get("schema_version") == "unsafe-review-gate/v1"
+            and gate.get("status") == "advisory"
+            and bool(gate.get("trust_boundary"))
+            and gate.get("artifacts", {}).get("comment_plan") == "comment-plan.json"
+            and comment_plan.get("schema_version") == "0.1"
+            and comment.get("card_id") == card.get("id")
+            and bool(comment.get("operation_family"))
+            and bool(comment.get("trust_boundary"))
+            and isinstance(comment.get("line"), int)
+            and isinstance(comment.get("changed_line"), bool)
+        )
+        add_row("consumer-ub-review-shape", ub_shape_ok, 0)
+        consumer_evidence["ub_review_shape"] = {
+            "gate_sha256": sha256_file(gate_path),
+            "comment_plan_sha256": sha256_file(fixture_bundle / "comment-plan.json"),
+            "card_id": comment.get("card_id"),
+            "operation_family": comment.get("operation_family"),
+            "trust_boundary_preserved": bool(comment.get("trust_boundary")),
+        }
+    except Exception as error:  # noqa: BLE001
+        add_row("consumer-ub-review-shape", False, 1, str(error))
+
+    if args.tokmd:
+        tokmd = args.tokmd.resolve(strict=True)
+        tokmd_version = run([tokmd, "--version"], cwd=scratch)
+        add_row(
+            "consumer-tokmd-version",
+            tokmd_version.returncode == 0 and "tokmd 1.15.0" in tokmd_version.stdout,
+            tokmd_version.returncode,
+            tokmd_version.stdout.strip(),
+        )
+        tokmd_outputs = {}
+        for preset in (
+            "bun-ub-handoff",
+            "bun-ub-pr-body",
+            "bun-ub-ledger-note",
+            "bun-ub-review-map",
+            "bun-ub-next-pick",
+        ):
+            output_path = scratch / f"tokmd-{preset}.md"
+            result = run(
+                [
+                    tokmd,
+                    "render",
+                    "--from-packets",
+                    fixture_bundle,
+                    "--preset",
+                    preset,
+                    "--output",
+                    output_path,
+                ],
+                cwd=scratch,
+                timeout=120,
+            )
+            output_ok = (
+                result.returncode == 0
+                and output_path.is_file()
+                and output_path.stat().st_size > 0
+            )
+            add_row(
+                f"consumer-tokmd-{preset}",
+                output_ok,
+                result.returncode,
+                str(output_path.stat().st_size if output_path.is_file() else 0),
+            )
+            if output_path.is_file():
+                tokmd_outputs[preset] = {
+                    "output_sha256": sha256_file(output_path),
+                    "bytes": output_path.stat().st_size,
+                }
+        consumer_evidence["tokmd"] = {
+            "version_output": tokmd_version.stdout.strip(),
+            "presets": tokmd_outputs,
+        }
+
+    if args.editor_bundle_js:
+        editor_js = args.editor_bundle_js.resolve(strict=True)
+        node_script = (
+            "const fs=require('fs');"
+            "const b=require(process.argv[1]);"
+            "const r=b.parseBundle(fs.readFileSync(process.argv[2],'utf8'));"
+            "const d=r.diagnostics[0];"
+            "const ok=r.warnings.length===0&&!!d&&d.cardId===r.hovers[0].cardId"
+            "&&d.code==='guard_missing'&&d.severity===2;"
+            "console.log(JSON.stringify({ok,warnings:r.warnings.length,"
+            "diagnostics:r.diagnostics.length,hovers:r.hovers.length,"
+            "code_actions:r.codeActions.length,card_id:d&&d.cardId}));"
+            "if(!ok) process.exit(1);"
+        )
+        editor_result = run(
+            [args.node, "-e", node_script, editor_js, lsp_json_path],
+            cwd=scratch,
+            timeout=120,
+        )
+        editor_ok = editor_result.returncode == 0 and '"ok":true' in editor_result.stdout
+        add_row(
+            "consumer-saved-editor-parse",
+            editor_ok,
+            editor_result.returncode,
+            editor_result.stdout.strip(),
+        )
+        consumer_evidence["saved_editor"] = {
+            "parser_sha256": sha256_file(editor_js),
+            "stdout": editor_result.stdout.strip()[:300],
+        }
+
+    try:
+        card_id = json.loads((fixture_bundle / "cards.json").read_text(encoding="utf-8"))["cards"][0]["id"]
+        confirm_result = run(
+            [
+                binary,
+                "confirm",
+                card_id,
+                "--dry-run",
+                "--root",
+                fixture,
+                "--diff",
+                fixture / "change.diff",
+            ],
+            cwd=scratch,
+            timeout=120,
+        )
+        confirm_ok = (
+            confirm_result.returncode == 0
+            and "dry run only; nothing was executed" in confirm_result.stdout
+            and "never executes witnesses by default" in confirm_result.stdout
+        )
+        add_row("confirm:dry-run-preview", confirm_ok, confirm_result.returncode)
+    except Exception as error:  # noqa: BLE001
+        add_row("confirm:dry-run-preview", False, 1, str(error))
+
+    policy_result = run(
+        [
+            binary,
+            "check",
+            "--root",
+            fixture,
+            "--diff",
+            fixture / "change.diff",
+            "--format",
+            "json",
+            "--policy",
+            "no-new-debt",
+        ],
+        cwd=scratch,
+        timeout=300,
+    )
+    add_row("policy:explicit-exit", policy_result.returncode == 1, policy_result.returncode)
+
+    repo_result = run(
+        [binary, "repo", "--root", fixture, "--include", "**/*.rs", "--list-files"],
+        cwd=scratch,
+        timeout=300,
+    )
+    add_row("repo:list-files", repo_result.returncode == 0, repo_result.returncode)
+
     failed = any(item["result"] != "pass" for item in rows if item["row"] in BASE_ROWS)
     combined = {
         "schema": "unsafe-review/installed-candidate-qualification/v1",
@@ -386,11 +564,13 @@ def main() -> int:
             "tokmd_packets_sha256": sha256_file(tokmd_packets_path) if tokmd_packets_path.is_file() else None,
             "gate_sha256": sha256_file(gate_path) if gate_path.is_file() else None,
         },
+        "consumer_evidence": consumer_evidence,
         "rows": rows,
         "result": "fail" if (failed or any(item["result"] != "pass" for item in rows)) else "pass",
         "limitations": [
             "Installed staged candidate package set on the named OS/toolchain; not a crates.io registry install and not a broad platform claim.",
-            "tokmd/ub-review/editor consumer ingestion rows are recorded separately; package install and installed LSP/agent rows do not substitute for them.",
+            "Bounded rows executed: installation/first-use/preview/PR bundle+verifier/failure exits/confirm dry-run/LSP-agent loop/selected consumer ingestion. Deep controlled-child confirmation outcome matrices, capped or timed-out scan matrices, and provider/model-assisted runs were not executed in this slice.",
+            "tokmd/ub-review/editor consumer rows cover the named pinned revisions and selected candidate bundle; they do not establish universal consumer compatibility.",
             "No safety, UB-free status, Miri-clean status, site-execution, or calibrated-accuracy claim.",
         ],
     }

@@ -451,15 +451,19 @@ def main() -> int:
     lockfile_sha256 = sha256_file(repo_root / "Cargo.lock")
 
     rustc = run(
-        ["rustc", "--version"], cwd=work, log_path=logs / "toolchain.log"
+        ["rustc", "--version"], cwd=repo_root, log_path=logs / "toolchain.log"
     )
     require_ok(rustc, "rustc --version", logs / "toolchain.log")
-    cargo = run(["cargo", "--version"], cwd=work, log_path=logs / "toolchain.log")
+    cargo = run(["cargo", "--version"], cwd=repo_root, log_path=logs / "toolchain.log")
     require_ok(cargo, "cargo --version", logs / "toolchain.log")
     toolchain = {
         "rustc": rustc.stdout.strip(),
         "cargo": cargo.stdout.strip(),
     }
+    if not toolchain["rustc"].startswith("rustc 1.98"):
+        raise SystemExit(
+            f"candidate proof requires the frozen Rust 1.98 toolchain; got {toolchain['rustc']}"
+        )
 
     vendor = run(
         ["cargo", "vendor", "--locked", str(vendor_dir)],
