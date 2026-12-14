@@ -1,31 +1,106 @@
 use crate::analysis::{classify, evidence, obligations, receipts, witness};
 use crate::domain::{
-    ContractEvidence, MissingEvidence, NextAction, OperationFamily, Priority, ProofPath,
-    ReviewCard, ReviewClass, WitnessKind, WitnessRoute,
+    ContractEvidence, GENERIC_GUARD_MISSING_MESSAGE, MissingEvidence, NextAction,
+    ObligationEvidence, OperationFamily, Priority, ProofPath, ReviewCard, ReviewClass, WitnessKind,
+    WitnessRoute,
 };
 
-pub(super) struct CardBuildContext<'a> {
-    pub root: &'a std::path::Path,
+const GENERIC_DISCHARGE_SUMMARIES: &[&str] = &[
+    "No obligation-specific guard code was detected",
+    "No length or bounds guard code was detected",
+    "No alignment guard code was detected",
+    "No capacity guard code was detected",
+    "No nullability guard code was detected",
+    "No pointer-liveness evidence was detected",
+    "No Vec::from_raw_parts same-origin pointer/capacity evidence was detected",
+    "No return-value check with a diverging error arm was detected",
+    "No initialization evidence was detected",
+];
+
+fn is_generic_discharge_summary(evidence: &ObligationEvidence) -> bool {
+    let summary = evidence.discharge.summary.as_str();
+    GENERIC_DISCHARGE_SUMMARIES.contains(&summary)
+        || summary
+            == format!(
+                "No obligation-specific guard code was detected for the `{}` obligation (no guard pattern is recognized for this obligation)",
+                evidence.obligation.key
+            )
+}
+
+fn specific_discharge_summaries(evidence: &[ObligationEvidence]) -> Vec<&str> {
+    let mut summaries: Vec<&str> = Vec::new();
+    for entry in evidence {
+        if !entry.discharge.present
+            && !is_generic_discharge_summary(entry)
+            && !summaries.contains(&entry.discharge.summary.as_str())
+        {
+            summaries.push(entry.discharge.summary.as_str());
+        }
+    }
+    summaries
+}
+
+fn guard_missing_message(evidence: &[ObligationEvidence]) -> String {
+    let specific = specific_discharge_summaries(evidence);
+    if specific.is_empty() {
+        GENERIC_GUARD_MISSING_MESSAGE.to_string()
+    } else {
+        format!("{}: {}", GENERIC_GUARD_MISSING_MESSAGE, specific.join("; "))
+    }
+}
+
+pub(super) struct CardBuildContext<'a, 'source> {
+    pub reach_sources: &'a evidence::ReachSources<'source>,
     pub package: &'a str,
     pub receipt_index: &'a receipts::ReceiptIndex,
     pub policy_state: &'a crate::policy::PolicyState,
     pub identity_counts: &'a mut std::collections::BTreeMap<String, usize>,
+    pub tree_facts: &'a receipts::CurrentTreeFacts,
 }
 
 pub(super) fn build_card(
-    ctx: &mut CardBuildContext<'_>,
+    ctx: &mut CardBuildContext<'_, '_>,
     scanned_site: crate::analysis::scanner::ScannedSite,
-) -> ReviewCard {
+) -> Option<ReviewCard> {
     let hazards = obligations::hazards_for(&scanned_site.operation.family);
-    let obligations = obligations::obligations_for(&scanned_site.operation.family);
+    // Occurrences are assigned in source order, before applying local
+    // selection. A later duplicate cannot inherit the first site's ledger.
+    let id =
+        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
+    if scanned_site.selection == crate::analysis::scanner::SiteSelection::IdentityOnly {
+        return None;
+    }
+    let mut obligations = obligations::obligations_for(&scanned_site.operation.family);
+    if scanned_site.operation.family == OperationFamily::Ffi {
+        obligations.extend(obligations::ffi_return_value_obligation(
+            scanned_site.operation.bound_name.as_deref(),
+        ));
+    }
     let contract = evidence::contract_evidence(&scanned_site);
     let contract_for_classification = operation_contract_override(&scanned_site.operation.family)
         .unwrap_or_else(|| contract.clone());
-    let (reach, related_tests) =
-        evidence::reach_evidence(ctx.root, scanned_site.site.owner.as_ref());
-    let id =
-        super::card_identity::card_id(ctx.package, &scanned_site, &hazards, ctx.identity_counts);
-    let reach = ctx.receipt_index.reach_evidence_for(&id, reach);
+    let (static_reach, related_tests) =
+        ctx.reach_sources.lookup(scanned_site.site.owner.as_deref());
+    // Probe routes from static reach carry the same commands as the final
+    // routes (`reached` only adjusts reason text), so the invocation digest
+    // re-derived here is stable regardless of receipt-augmented reach.
+    let probe_routes = witness::routes_for(
+        &hazards,
+        scanned_site.site.owner.as_ref(),
+        static_reach.state != "unreached",
+    );
+    let current = receipts::current_binding_for_parts(
+        &id.0,
+        scanned_site.operation.family.as_str(),
+        scanned_site.site.owner.as_deref(),
+        &scanned_site.site.location.file,
+        &scanned_site.site.snippet,
+        &probe_routes,
+        ctx.tree_facts,
+    );
+    let reach = ctx
+        .receipt_index
+        .reach_evidence_for(&id, static_reach, &current);
     let mut obligation_evidence = evidence::obligation_evidence(
         &scanned_site,
         &obligations,
@@ -33,7 +108,11 @@ pub(super) fn build_card(
         &reach,
     );
     let discharge = evidence::summarize_discharge(&obligation_evidence);
-    let routes = witness::routes_for(&hazards, scanned_site.site.owner.as_ref());
+    let routes = witness::routes_for(
+        &hazards,
+        scanned_site.site.owner.as_ref(),
+        reach.state != "unreached",
+    );
     let (mut class, mut priority, confidence) =
         classify::classify(&hazards, &contract_for_classification, &discharge, &reach);
     let mut missing = Vec::new();
@@ -51,7 +130,7 @@ pub(super) fn build_card(
     if !discharge.present {
         missing.push(MissingEvidence::new(
             "guard",
-            "Missing visible local guard for inferred safety obligations",
+            guard_missing_message(&obligation_evidence),
         ));
     }
     if reach.state == "unreached" {
@@ -66,40 +145,47 @@ pub(super) fn build_card(
         .filter_map(|route| route.command.clone())
         .collect::<Vec<_>>();
 
-    let witness_evidence = ctx.receipt_index.witness_evidence_for(&id, &routes);
+    let witness_evidence = ctx
+        .receipt_index
+        .witness_evidence_for(&id, &routes, &current);
 
     if witness_evidence.present {
         for evidence in &mut obligation_evidence {
             evidence.witness = crate::domain::EvidenceState::present(&witness_evidence.summary);
         }
-        if class == ReviewClass::GuardedUnwitnessed {
+        // A structured verdict (`confirmed` / `not_reproduced` /
+        // `inconclusive`) is an observation about one run, not a discharge of
+        // the witness obligation: a reproduced failure still requires
+        // attention, an inconclusive run leaves adequacy unresolved, and a
+        // single non-reproduction is not a safety claim. Keep the witness
+        // work open (and the hazard-derived priority intact) while retaining
+        // the receipt evidence and its limitations in the slots. Only a
+        // verdict-less receipt (legacy/human `executed` / `receipt_imported`
+        // provenance) closes the card as before.
+        if class == ReviewClass::GuardedUnwitnessed && witness_evidence.verdict.is_none() {
             class = ReviewClass::GuardedAndWitnessed;
-            // A `confirmed` verdict means the runtime witness observed a
-            // failure at the site. That preserves the safety obligation and
-            // increases urgency: do NOT lower priority. The site was
-            // witnessed (hence `GuardedAndWitnessed`), but the observed
-            // failure is evidence the unsafe code triggered the hazard — not
-            // that it is safe. All other verdicts (absent / `not_reproduced`
-            // / `inconclusive`) lower priority to Low as before.
-            if witness_evidence.verdict.as_deref() != Some("confirmed") {
-                priority = Priority::Low;
-            }
+            priority = Priority::Low;
         }
-    } else if class == ReviewClass::GuardedUnwitnessed
-        && ctx.receipt_index.has_tool_mismatch_for(&id, &routes)
-    {
-        // A receipt exists but its tool does not match any routed witness tool.
-        // Only upgrade from GuardedUnwitnessed: the card is otherwise sound
-        // (contract + guard + reach present) but the receipt is broken.
-        // Surfacing it as WitnessMismatch lets every output surface treat it as
-        // an open actionable condition (see is_actionable() in classification.rs).
-        class = ReviewClass::WitnessMismatch;
-        // Propagate the mismatch summary into the obligation-level witness slot
-        // so that the top-level card.witness.summary and each obligation's
-        // evidence.witness.summary remain consistent (the check-fixtures gate
-        // enforces this invariant).
+    } else {
+        // Missing, mismatched, stale, or unknown: no imported receipt counts
+        // as current evidence. Every obligation-level witness slot carries
+        // the same missing summary as the top-level card witness slot so
+        // that the two remain consistent (the check-fixtures gate enforces
+        // this invariant); the summary names the cause — absent, wrong
+        // tool, stale, or unknown subject — while the card keeps its
+        // urgency and the witness gap stays open.
         for evidence in &mut obligation_evidence {
             evidence.witness = crate::domain::EvidenceState::missing(&witness_evidence.summary);
+        }
+        if class == ReviewClass::GuardedUnwitnessed
+            && ctx.receipt_index.has_tool_mismatch_for(&id, &routes)
+        {
+            // A receipt exists but its tool does not match any routed witness tool.
+            // Only upgrade from GuardedUnwitnessed: the card is otherwise sound
+            // (contract + guard + reach present) but the receipt is broken.
+            // Surfacing it as WitnessMismatch lets every output surface treat it as
+            // an open actionable condition (see is_actionable() in classification.rs).
+            class = ReviewClass::WitnessMismatch;
         }
     }
 
@@ -134,6 +220,7 @@ pub(super) fn build_card(
             contract_for_classification.present,
             scanned_site.site.owner.as_deref(),
             &scanned_site.context_before,
+            witness_evidence.confirmation_state(),
         )
     };
     let next_action = NextAction {
@@ -159,7 +246,7 @@ pub(super) fn build_card(
         ));
     }
 
-    ReviewCard {
+    Some(ReviewCard {
         id,
         class,
         priority,
@@ -178,7 +265,7 @@ pub(super) fn build_card(
         routes,
         next_action,
         related_tests,
-    }
+    })
 }
 
 fn proof_path_for(class: &ReviewClass, routes: &[WitnessRoute]) -> ProofPath {
@@ -232,5 +319,81 @@ fn operation_contract_override(family: &OperationFamily) -> Option<ContractEvide
             "Stable-byte-source native FFI heuristic uses byte-stability evidence, not unsafe API safety docs",
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{EvidenceState, SafetyObligation};
+
+    fn evidence(key: &str, summary: &str, present: bool) -> ObligationEvidence {
+        let discharge = if present {
+            EvidenceState::present(summary)
+        } else {
+            EvidenceState::missing(summary)
+        };
+        ObligationEvidence {
+            obligation: SafetyObligation::new(key, "desc"),
+            contract: EvidenceState::missing("contract"),
+            discharge,
+            reach: EvidenceState::missing("reach"),
+            witness: EvidenceState::missing("witness"),
+        }
+    }
+
+    #[test]
+    fn specific_discharge_is_appended_after_generic_guard_text() {
+        for summary in [
+            "asm template addresses memory while options declare nomem",
+            "asm template writes memory through its destination operand while options declare readonly",
+        ] {
+            let message = guard_missing_message(&[evidence("asm", summary, false)]);
+            assert_eq!(
+                message,
+                format!("{GENERIC_GUARD_MISSING_MESSAGE}: {summary}")
+            );
+        }
+    }
+
+    #[test]
+    fn generic_discharge_stays_byte_identical() {
+        for (key, summary) in [
+            ("asm", "No obligation-specific guard code was detected"),
+            ("bounds", "No length or bounds guard code was detected"),
+            ("alignment", "No alignment guard code was detected"),
+            (
+                "unhandled",
+                "No obligation-specific guard code was detected for the `unhandled` obligation (no guard pattern is recognized for this obligation)",
+            ),
+        ] {
+            assert_eq!(
+                guard_missing_message(&[evidence(key, summary, false)]),
+                GENERIC_GUARD_MISSING_MESSAGE
+            );
+        }
+    }
+
+    #[test]
+    fn present_and_duplicate_discharge_do_not_project() {
+        let present = guard_missing_message(&[evidence(
+            "asm",
+            "asm template addresses memory while options declare nomem",
+            true,
+        )]);
+        assert_eq!(present, GENERIC_GUARD_MISSING_MESSAGE);
+        let dup = guard_missing_message(&[
+            evidence(
+                "asm",
+                "asm template addresses memory while options declare nomem",
+                false,
+            ),
+            evidence(
+                "asm",
+                "asm template addresses memory while options declare nomem",
+                false,
+            ),
+        ]);
+        assert_eq!(dup.matches("asm template addresses memory").count(), 1);
     }
 }

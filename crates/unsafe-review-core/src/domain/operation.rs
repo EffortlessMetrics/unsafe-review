@@ -61,6 +61,7 @@ pub enum OperationFamily {
     UnsafeImplSendSync,
     Ffi,
     StaticMut,
+    UnionFieldRead,
     InlineAsm,
     TargetFeature,
     PanicFromSafeJs,
@@ -103,6 +104,7 @@ impl OperationFamily {
             Self::UnsafeImplSendSync => "unsafe_impl_send_sync",
             Self::Ffi => "ffi",
             Self::StaticMut => "static_mut",
+            Self::UnionFieldRead => "union_field_read",
             Self::InlineAsm => "inline_asm",
             Self::TargetFeature => "target_feature",
             Self::PanicFromSafeJs => "panic_from_safe_js",
@@ -120,6 +122,11 @@ impl OperationFamily {
 pub struct UnsafeOperation {
     pub family: OperationFamily,
     pub expression: String,
+    /// Name the enclosing statement binds this operation's value to, when the
+    /// scanner recovers one (e.g. `result` in `let result = unsafe { ... }`).
+    /// `None` for discarded, ignored, or nested values. Evidence recognizers
+    /// use it for same-name guard discipline; it never enters card identity.
+    pub bound_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +138,29 @@ pub struct UnsafeSite {
     pub public_api_surface: bool,
     pub changed: bool,
     pub snippet: String,
+    /// Source role of the file owning this site, recovered at scan time.
+    /// Pipeline-internal routing data (summary role counts); projections
+    /// omit it until a surface needs it, so it never enters card identity.
+    pub(crate) role: SourceRole,
+}
+
+/// Source role of the code owning an unsafe site: which review bucket the
+/// finding belongs to. Unknown is the default; only positively-evidenced
+/// roles classify.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceRole {
+    /// Ordinary source code reviewed as production work.
+    Production,
+    /// Test code: tests/ or test/ paths, _test/_tests stems, or a site
+    /// inside a #[cfg(test)] region. Visible, never auto-suppressed.
+    Test,
+    /// Machine-generated production code: generated path signals or an
+    /// @generated file marker. Generated origin does not exempt a seam
+    /// from production review work.
+    Generated,
+    /// No positive signal: examples, shared/ambiguous includes, benches,
+    /// root-level files, and anything else without role evidence.
+    Unknown,
 }
 
 #[cfg(test)]
@@ -203,6 +233,7 @@ mod tests {
             (OperationFamily::UnsafeImplSendSync, "unsafe_impl_send_sync"),
             (OperationFamily::Ffi, "ffi"),
             (OperationFamily::StaticMut, "static_mut"),
+            (OperationFamily::UnionFieldRead, "union_field_read"),
             (OperationFamily::InlineAsm, "inline_asm"),
             (OperationFamily::TargetFeature, "target_feature"),
             (OperationFamily::PanicFromSafeJs, "panic_from_safe_js"),

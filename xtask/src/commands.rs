@@ -45,10 +45,13 @@ pub(crate) enum XtaskCommand {
     CheckSurfaceDeterminism,
     CheckRealPrCorpus,
     CheckCorpusPartitions,
+    CheckSeamBatch,
+    CheckReleaseTruth,
     CheckEvidenceLossChallenges,
     CheckExternalPilots,
     ExternalPilotRollup,
     LspSmoke,
+    LatencyBaseline(Vec<String>),
     CheckLocal(Vec<String>),
     CheckLocalRun(String),
     DogfoodExec(Vec<String>),
@@ -172,8 +175,14 @@ impl XtaskCommand {
             Some("check-real-pr-corpus") => {
                 parse_no_extra(args, "check-real-pr-corpus", Self::CheckRealPrCorpus)
             }
+            Some("check-release-truth") => {
+                parse_no_extra(args, "check-release-truth", Self::CheckReleaseTruth)
+            }
             Some("check-corpus-partitions") => {
                 parse_no_extra(args, "check-corpus-partitions", Self::CheckCorpusPartitions)
+            }
+            Some("check-seam-batch") => {
+                parse_no_extra(args, "check-seam-batch", Self::CheckSeamBatch)
             }
             Some("check-evidence-loss-challenges") => parse_no_extra(
                 args,
@@ -199,6 +208,10 @@ impl XtaskCommand {
                 Ok(Self::CheckLocalRun(id))
             }
             Some("lsp-smoke") => parse_no_extra(args, "lsp-smoke", Self::LspSmoke),
+            Some("latency-baseline") => {
+                // All trailing args are forwarded to the LatencyBaseline arg parser.
+                Ok(Self::LatencyBaseline(args.to_vec()))
+            }
             Some("dogfood-exec") => {
                 // All trailing args are forwarded to the DogfoodExec arg parser.
                 Ok(Self::DogfoodExec(args.to_vec()))

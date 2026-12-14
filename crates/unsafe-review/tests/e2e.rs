@@ -7,7 +7,44 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use unsafe_review_core::WitnessReceipt;
+use unsafe_review_core::{
+    AnalysisMode, AnalyzeInput, DiffSource, PolicyMode, Scope, SubjectBinding, SubjectMovement,
+    WitnessReceipt, evaluate_base_head_movement, parse_command_line,
+};
+
+#[test]
+fn quickstart_filter_selects_the_related_fixture_test() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture_root("raw_pointer_alignment");
+    let temp = TempDir::new("unsafe-review-quickstart")?;
+    let result = run_success_in_dir(
+        ["check", "--diff", "change.diff", "--format", "json"].map(os),
+        &fixture,
+    )?;
+    let report = parse_json(&stdout_text(&result)?)?;
+    let card = &report["cards"][0];
+    let command = json_str(&card["verify_commands"][0], "verify command")?;
+    let filter = command
+        .strip_prefix("cargo +nightly miri test ")
+        .ok_or("expected a focused Miri suggestion")?;
+    let test = json_str(&card["related_tests"][0]["name"], "related test")?;
+
+    // List tests with the ordinary harness, without invoking a witness or
+    // executing the unsafe operation. A filter matching zero tests exits 0.
+    let listing = checked_output(
+        Command::new(env!("CARGO"))
+            .current_dir(&fixture)
+            .args(["test", "--frozen", "--lib", "--target-dir"])
+            .arg(temp.path())
+            .args([filter, "--", "--list"]),
+    )?;
+    let names = stdout_text(&listing)?;
+    let suffix = format!("::{test}: test");
+    assert!(
+        names.lines().any(|line| line.ends_with(&suffix)),
+        "filter {filter:?} missed {test:?} in {names:?}"
+    );
+    Ok(())
+}
 
 #[test]
 fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Box<dyn Error>> {
@@ -153,6 +190,7 @@ fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Bo
     assert_eq!(stdout_text(&summary)?.trim(), "");
     let summary_text = fs::read_to_string(&summary_path)?;
     assert!(summary_text.contains("# unsafe-review PR summary"));
+    assert!(summary_text.contains("from the reviewed repository root"));
     assert!(summary_text.contains("- Diff scope: 1 file changed (1 Rust, 0 non-Rust)"));
     assert!(summary_text.contains("## Card table"));
     assert!(summary_text.contains("- Operation: `unsafe { ptr.cast::<Header>().read() }`"));
@@ -180,6 +218,7 @@ fn check_artifact_formats_context_and_explain_work_end_to_end() -> Result<(), Bo
     assert_eq!(stdout_text(&github_summary)?.trim(), "");
     let github_summary_text = fs::read_to_string(&github_summary_path)?;
     assert!(github_summary_text.contains("## unsafe-review advisory summary"));
+    assert!(github_summary_text.contains("from the reviewed repository root"));
     assert!(github_summary_text.contains("- Diff scope: 1 file changed (1 Rust, 0 non-Rust)"));
     assert!(github_summary_text.contains("## Top card"));
     assert!(github_summary_text.contains(&format!("- ID: `{card_id}`")));
@@ -1905,12 +1944,8 @@ fn manual_candidate_receipts_audit_as_manual_advisory_targets() -> Result<(), Bo
     Ok(())
 }
 
-#[test]
-fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
-    let source_fixture = fixture_root("raw_pointer_alignment");
-    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
-    let fixture = temp.path().join("fixture");
-    copy_dir_all(&source_fixture, &fixture)?;
+fn prepare_first_pr_fixture(fixture: &Path) -> Result<(), Box<dyn Error>> {
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), fixture)?;
     let candidate_dir = fixture.join(".unsafe-review").join("candidates");
     fs::create_dir_all(&candidate_dir)?;
     fs::write(
@@ -1921,9 +1956,123 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         candidate_dir.join("R4R2-S002.json"),
         mysql_manual_candidate_json(),
     )?;
-    let out_dir = temp.path().join("unsafe-review");
+    Ok(())
+}
 
-    let output = run_success([
+#[test]
+fn first_pr_retains_the_recipe_and_manual_guidance_in_large_bundles() -> Result<(), Box<dyn Error>>
+{
+    for (name, seeded) in [
+        ("raw_pointer_alignment", false),
+        ("box_from_raw", true),
+        ("js_buffer_stale_span_stale_detached_check", true),
+    ] {
+        let temp = TempDir::new("unsafe-review-first-pr-large")?;
+        let root = temp.path().join("fixture");
+        copy_dir_all(&fixture_root(name), &root)?;
+        let candidates = root.join(".unsafe-review/candidates");
+        fs::create_dir_all(&candidates)?;
+        fs::write(
+            candidates.join("R4R2-S002.json"),
+            mysql_manual_candidate_json(),
+        )?;
+        if seeded {
+            fs::write(candidates.join("R4R2-S001.json"), manual_candidate_json())?;
+            write_textdecoder_stable_byte_seed_ledger(&root)?;
+        }
+        run_success_in_dir(
+            [
+                "first-pr",
+                "--root",
+                "fixture",
+                "--diff",
+                "fixture/change.diff",
+                "--out-dir",
+                "out",
+            ]
+            .map(os),
+            temp.path(),
+        )?;
+        let out = temp.path().join("out");
+        let compact = fs::read_to_string(out.join("github-summary.md"))?;
+        let full = fs::read_to_string(out.join("pr-summary.md"))?;
+        let words = compact.split_whitespace().count();
+        assert!(words <= 750, "{name}: {words} words");
+        let id = compact
+            .lines()
+            .find_map(|line| line.strip_prefix("- ID: "))
+            .ok_or("missing top card")?;
+        assert!(compact.contains(&format!(
+            "See `pr-summary.md` for build steps and limitations for {id}."
+        )));
+        assert!(compact.contains("- Confirmation step: "));
+        assert!(compact.contains("- First fix option: "));
+        assert!(compact.contains("manual-repair-queue.json"));
+        if seeded {
+            assert!(compact.contains("bun-stable-byte-textdecoder-sab"));
+        } else {
+            assert!(compact.contains("R4R2-S002"));
+        }
+        assert!(full.contains(&format!("- Top card: {id}")));
+        assert!(full.contains("- Build/run this first: "));
+        assert!(full.contains("Limitation: Minimal repro cue only"));
+    }
+    Ok(())
+}
+
+#[test]
+fn first_pr_links_oversized_manual_guidance_without_truncating_instructions()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-guidance")?;
+    let root = temp.path().join("fixture");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &root)?;
+    let candidates = root.join(".unsafe-review/candidates");
+    fs::create_dir_all(&candidates)?;
+    let mut candidate: serde_json::Value = serde_json::from_str(mysql_manual_candidate_json())?;
+    let option = format!(
+        "{}Stop before extending the contract.",
+        "Check the lifetime. ".repeat(300)
+    );
+    candidate["fix_options"][0] = serde_json::json!(option);
+    let path = candidates.join("R4R2-S002.json");
+    fs::write(&path, candidate.to_string())?;
+    let args = [
+        "first-pr",
+        "--root",
+        "fixture",
+        "--diff",
+        "fixture/change.diff",
+        "--out-dir",
+        "out",
+    ];
+    run_success_in_dir(args.map(os), temp.path())?;
+    let out = temp.path().join("out");
+    let summary = fs::read_to_string(out.join("github-summary.md"))?;
+    assert!(summary.split_whitespace().count() <= 750);
+    assert!(summary.contains("see `pr-summary.md` for guidance and scope limits for `R4R2-S002`"));
+    assert!(summary.contains("- Proof mode:") && summary.contains("- Guidance:"));
+    assert!(!summary.contains("Check the lifetime."));
+    assert!(fs::read_to_string(out.join("pr-summary.md"))?.contains(&option));
+
+    // Refuse to replace any part of an existing bundle if essential metadata
+    // cannot fit, even after moving the complete instructions to the full report.
+    candidate["stable_byte"]["source"] = serde_json::json!("source ".repeat(900).trim());
+    fs::write(&path, candidate.to_string())?;
+    let result = run_failure_in_dir(args.map(os), temp.path())?;
+    assert_failure_contains(&result, "github-summary.md still needs");
+    assert_eq!(summary, fs::read_to_string(out.join("github-summary.md"))?);
+    Ok(())
+}
+
+#[test]
+fn first_pr_compacts_long_manual_paths_without_losing_commands() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-long-root")?;
+    let fixture = temp
+        .path()
+        .join("a repository with many separate words in its name");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    run_success([
         os("first-pr"),
         os("--root"),
         fixture.as_os_str().to_os_string(),
@@ -1932,6 +2081,42 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
         os("--out-dir"),
         out_dir.as_os_str().to_os_string(),
     ])?;
+    let compact = fs::read_to_string(out_dir.join("github-summary.md"))?;
+    assert!(compact.split_whitespace().count() <= 750);
+    assert!(compact.contains("commands without `--root` from the reviewed repository root"));
+    for args in [
+        ["context", "R4R2-S001", "--json"],
+        ["candidate", "witness-plan", "R4R2-S001"],
+    ] {
+        assert!(compact.contains(&format!("`unsafe-review {}`", args.join(" "))));
+        let output = run_success_in_dir(args.map(os), &fixture)?;
+        assert!(stdout_text(&output)?.contains("R4R2-S001"));
+    }
+    let full = fs::read_to_string(out_dir.join("pr-summary.md"))?;
+    assert!(full.contains("unsafe-review context --root "));
+    assert!(full.contains("unsafe-review candidate witness-plan --root "));
+    assert!(full.contains("a repository with many separate words in its name"));
+    Ok(())
+}
+
+#[test]
+fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-e2e")?;
+    let fixture = temp.path().join("fixture");
+    prepare_first_pr_fixture(&fixture)?;
+    let out_dir = temp.path().join("unsafe-review");
+    let output = run_success_in_dir(
+        [
+            os("first-pr"),
+            os("--root"),
+            os("fixture"),
+            os("--diff"),
+            os("fixture/change.diff"),
+            os("--out-dir"),
+            out_dir.as_os_str().to_os_string(),
+        ],
+        temp.path(),
+    )?;
     let stdout = stdout_text(&output)?;
 
     assert!(stdout.contains("unsafe-review first-pr"));
@@ -2730,7 +2915,16 @@ fn first_pr_writes_standard_advisory_review_bundle() -> Result<(), Box<dyn Error
     assert!(github_summary.contains("enforce blocking policy"));
     assert!(!github_summary.contains("# unsafe-review PR summary"));
     assert!(!github_summary.contains("## Card table"));
+    assert!(github_summary.split_whitespace().count() <= 750);
     assert_manual_candidate_front_panel(&github_summary, "## Open next", 1, true);
+    // Manual commands include --root while card commands rely on the cwd.
+    for report in [&summary, &github_summary] {
+        assert!(report.contains("unsafe-review context --root "));
+        assert!(report.contains("commands without `--root` from the reviewed repository root"));
+        assert!(
+            report.contains("relative `--root`, run it from the directory where you generated")
+        );
+    }
 
     let manual_candidates =
         parse_json(&fs::read_to_string(out_dir.join("manual-candidates.json"))?)?;
@@ -4479,19 +4673,47 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
     assert!(text.contains("route: miri"));
     assert!(text.contains(&format!("command: {command_text}")));
     assert!(text.contains("command provenance: --command override (author-controlled)"));
+    let expected_program = if cfg!(windows) {
+        ".\\miri_confirm_helper.exe"
+    } else {
+        "./miri_confirm_helper"
+    };
+    assert!(
+        text.lines()
+            .any(|line| line.strip_prefix("parsed program: ") == Some(expected_program)),
+        "dry run must preserve the fixture executable token: {text}"
+    );
     assert!(text.contains("expected evidence: a `miri` witness receipt"));
     assert!(text.contains("dry run only; nothing was executed"));
     assert!(!receipt_path.exists(), "dry run must not write a receipt");
     assert!(!root.join(".unsafe-review/receipts").exists());
     assert!(!root.join("target/unsafe-review-confirm").exists());
 
+    // The same helper succeeds below. An unreadable command preview must
+    // stop before the child is started, without creating a receipt.
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let blocked = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+        .args(["confirm", "--allow-heavy", "--author", "e2e/confirm"])
+        .args(["--command", &command_text, "--out"])
+        .arg(&receipt_path)
+        .arg(&card_id)
+        .current_dir(&root)
+        .stdout(writer)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("write command provenance failed"),
+        "{stderr}"
+    );
+    assert!(!receipt_path.exists());
+
     let execution = run_success_in_dir(
         vec![
             os("confirm"),
             os("--root"),
             os("."),
-            os("--diff"),
-            os("change.diff"),
             os("--allow-heavy"),
             os("--author"),
             os("e2e/confirm"),
@@ -4523,6 +4745,42 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
         Some(WitnessReceipt::command_hash(&command_text))
     );
     assert_eq!(receipt.verdict.as_deref(), Some("not_reproduced"));
+    // The executed receipt must bind the observation to the reviewed
+    // subject through the same canonical facts the import consumer
+    // re-derives: card identity, operation family, owner, file, snippet,
+    // scope, invocation digest, and capture completeness.
+    let subject = receipt.subject.as_ref().ok_or("missing subject")?;
+    assert_eq!(subject.scope.as_deref(), Some("repo"));
+    let executed = parse_command_line(&command_text)
+        .map_err(|err| format!("parse executed command failed: {err}"))?;
+    assert_eq!(
+        subject.invocation_digest.as_deref(),
+        Some(executed.digest().as_str()),
+        "subject must record the executed invocation digest"
+    );
+    assert_eq!(subject.captured_complete, Some(true));
+    let card_json = run_success_in_dir(
+        [
+            os("check"),
+            os("--root"),
+            os("."),
+            os("--diff"),
+            os("change.diff"),
+            os("--format"),
+            os("json"),
+        ],
+        &root,
+    )?;
+    let cards = parse_json(&stdout_text(&card_json)?)?;
+    let site = &cards["cards"][0]["site"];
+    let expected_subject = SubjectBinding::digest_subject_for(
+        &card_id,
+        "raw_pointer_read",
+        json_str(&site["owner"], "cards[0].site.owner")?,
+        json_str(&site["file"], "cards[0].site.file")?,
+        json_str(&site["snippet"], "cards[0].site.snippet")?,
+    );
+    assert_eq!(subject.subject_digest, expected_subject);
     let recorded_at = receipt
         .recorded_at
         .as_deref()
@@ -4553,6 +4811,34 @@ fn confirm_dry_run_and_execution_preserve_current_card_and_receipt_provenance()
     assert!(limitations.iter().all(|item| !item.contains("did not run")));
     assert!(!root.join(".unsafe-review/receipts").exists());
     assert!(!root.join("target/unsafe-review-confirm").exists());
+
+    let diff_out = temp.path().join("diff execution rejected.json");
+    let diff_execution = run_failure_in_dir(
+        vec![
+            os("confirm"),
+            os("--root"),
+            os("."),
+            os("--diff"),
+            os("change.diff"),
+            os("--allow-heavy"),
+            os("--author"),
+            os("e2e/confirm"),
+            os("--command"),
+            OsString::from(&command_text),
+            os("--out"),
+            diff_out.as_os_str().to_os_string(),
+            OsString::from(&card_id),
+        ],
+        &root,
+    )?;
+    assert_failure_contains(
+        &diff_execution,
+        "cannot execute a witness for a card resolved from a saved --diff patch",
+    );
+    assert!(
+        !diff_out.exists(),
+        "rejected diff execution must not write a receipt"
+    );
     Ok(())
 }
 
@@ -4643,8 +4929,6 @@ fn confirm_failures_write_only_the_documented_receipt_or_raw_log() -> Result<(),
             os("confirm"),
             os("--root"),
             os("."),
-            os("--diff"),
-            os("change.diff"),
             os("--allow-heavy"),
             os("--author"),
             os("e2e/confirm"),
@@ -4665,8 +4949,6 @@ fn confirm_failures_write_only_the_documented_receipt_or_raw_log() -> Result<(),
             os("confirm"),
             os("--root"),
             os("."),
-            os("--diff"),
-            os("change.diff"),
             os("--allow-heavy"),
             os("--author"),
             os("e2e/confirm"),
@@ -4691,8 +4973,6 @@ fn confirm_failures_write_only_the_documented_receipt_or_raw_log() -> Result<(),
             os("confirm"),
             os("--root"),
             os("."),
-            os("--diff"),
-            os("change.diff"),
             os("--allow-heavy"),
             os("--author"),
             os("e2e/confirm"),
@@ -5484,6 +5764,94 @@ fn repo_list_files_renders_json_and_markdown_scope_artifacts() -> Result<(), Box
 }
 
 #[test]
+fn closed_report_pipe_preserves_cli_exit_status() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture_root("raw_pointer_alignment");
+    for (args, expected) in [
+        (&["doctor"][..], 0),
+        (&["init"], 0),
+        (&["init", "--format", "json"], 0),
+        (&["receipt", "validate"], 0),
+        (&["baseline", "init", "--dry-run"], 0),
+        (&["baseline", "init", "--dry-run", "--format", "json"], 0),
+        (&["baseline", "refresh", "--dry-run"], 0),
+        (&["--help"], 0),
+        (&["check", "--help"], 0),
+        (&["repo", "--help"], 0),
+        (&["first-pr", "--help"], 0),
+        (&["--version"], 0),
+        (&["support"], 0),
+        (&["repo", "--policy", "no-new-debt", "--progress"], 1),
+        (&["repo", "--format", "json"], 0),
+        (&["check", "--diff", "change.diff", "--format", "json"], 0),
+        (
+            &["check", "--diff", "change.diff", "--policy", "no-new-debt"],
+            1,
+        ),
+    ] {
+        // Close the reader before spawning so this does not race the writer.
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args(args)
+            .current_dir(&fixture)
+            .stdout(writer)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {stderr}");
+        if expected == 1 {
+            assert!(stderr.contains("no-new-debt policy:"), "{stderr}");
+            // A pipeline may also redirect the diagnostic stream into stdout.
+            let (reader, writer) = std::io::pipe()?;
+            drop(reader);
+            let status = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+                .args(args)
+                .current_dir(&fixture)
+                .stdout(writer.try_clone()?)
+                .stderr(writer)
+                .status()?;
+            assert_eq!(
+                status.code(),
+                Some(expected),
+                "{args:?} with merged streams"
+            );
+        } else {
+            assert!(!stderr.contains("Broken pipe"), "{stderr}");
+        }
+    }
+    for command in ["pr", "first-pr"] {
+        let bundle = TempDir::new("unsafe-review-closed-pipe")?;
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args([command, "--diff", "change.diff", "--out-dir"])
+            .arg(bundle.path())
+            .current_dir(&fixture)
+            .stdout(writer)
+            .status()?;
+        assert!(status.success(), "{command}: {status}");
+        assert!(bundle.path().join("review-kit.json").is_file());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_storage_errors_are_tool_failures() -> Result<(), Box<dyn Error>> {
+    for args in [&["pr", "--help"][..], &["receipt", "validate"]] {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+        let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+            .args(args)
+            .current_dir(fixture_root("raw_pointer_alignment"))
+            .stdout(full)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("write report to stdout failed"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn doctor_reports_first_install_signals_without_running_witnesses() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
 
@@ -5898,6 +6266,51 @@ fn repo_analysis_failure_keeps_completed_file_partial_snapshot() -> Result<(), B
     Ok(())
 }
 
+// The pause and early-exit hooks are intentionally compiled out of release binaries.
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_repo_ignores_debug_test_controls() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-release-repo-e2e")?;
+    let scan_root = temp.path().join("fixture");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &scan_root)?;
+    fs::write(scan_root.join("src/z_safe.rs"), "pub fn safe() {}\n")?;
+    let report_path = temp.path().join("repo.json");
+    let ready_path = temp.path().join("paused");
+    let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
+        .args(["repo", "--root"])
+        .arg(&scan_root)
+        .args(["--format", "json", "--out"])
+        .arg(&report_path)
+        .env("UNSAFE_REVIEW_INTERNAL_REPO_STUB_TEST_EXIT", "1")
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE",
+            &ready_path,
+        )
+        .env("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS", "0")
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED",
+            "1",
+        )
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCAN_MS",
+            "0",
+        )
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!ready_path.exists());
+    assert!(!temp.path().join("repo.json.partial").exists());
+    let report = parse_json(&fs::read_to_string(report_path)?)?;
+    assert_eq!(report["scope"], "repo");
+    let status = parse_json(&fs::read_to_string(
+        temp.path().join("repo.json.status.json"),
+    )?)?;
+    assert_eq!(status["phase"], "complete");
+    assert_eq!(status["completed"], true);
+    assert_eq!(status["files_scanned"], 2);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -5909,6 +6322,13 @@ fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Er
     let partial_path = temp.path().join("repo.json.partial");
     let status_path = temp.path().join("repo.json.status.json");
 
+    // Timing margins: the child needs seconds of startup (process spawn,
+    // discovery, policy/receipt loads) before the first scan event, which
+    // already exceeds a 1s budget on loaded Windows runners and then times
+    // out at files_scanned=0 with no partial retained. The 15s budget keeps
+    // startup comfortably below the deadline, while the 20s injected
+    // post-scan pause (thread::sleep runs at least the requested duration)
+    // forces the timeout deterministically at files_scanned=1.
     let output = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
         .args([
             os("repo"),
@@ -5919,7 +6339,7 @@ fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Er
             os("--out"),
             report_path.as_os_str().to_os_string(),
             os("--timeout-seconds"),
-            os("1"),
+            os("15"),
         ])
         .env(
             "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED",
@@ -5927,7 +6347,7 @@ fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Er
         )
         .env(
             "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCAN_MS",
-            "1100",
+            "20000",
         )
         .output()?;
     if output.status.success() {
@@ -5942,7 +6362,7 @@ fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Er
     assert_eq!(stdout_text(&output)?.trim(), "");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("repo scan timed out after 1s"),
+        stderr.contains("repo scan timed out after 15s"),
         "stderr should explain the timeout: {stderr}"
     );
     assert!(
@@ -5983,7 +6403,7 @@ fn repo_timeout_keeps_completed_file_partial_snapshot() -> Result<(), Box<dyn Er
         status["error"]
             .as_str()
             .unwrap_or("")
-            .contains("repo scan timed out after 1s")
+            .contains("repo scan timed out after 15s")
     );
     assert!(
         status["partial_path"]
@@ -6032,7 +6452,8 @@ fn repo_status_sidecar_includes_per_file_timings_for_small_scan() -> Result<(), 
         !timings.is_empty(),
         "file_timings must be non-empty for a scan that scanned files"
     );
-    // Each entry must have 'file' (string) and 'scan_ms' (number).
+    // Each entry must have 'file' (string) and numeric 'scan_ms',
+    // 'bytes', 'lines', and 'sites' fields.
     for entry in timings {
         assert!(
             entry["file"].as_str().is_some(),
@@ -6041,6 +6462,18 @@ fn repo_status_sidecar_includes_per_file_timings_for_small_scan() -> Result<(), 
         assert!(
             entry["scan_ms"].as_u64().is_some(),
             "each file_timings entry must have a numeric 'scan_ms' field; got: {entry}"
+        );
+        assert!(
+            entry["bytes"].as_u64().is_some(),
+            "each file_timings entry must have a numeric 'bytes' field; got: {entry}"
+        );
+        assert!(
+            entry["lines"].as_u64().is_some(),
+            "each file_timings entry must have a numeric 'lines' field; got: {entry}"
+        );
+        assert!(
+            entry["sites"].as_u64().is_some(),
+            "each file_timings entry must have a numeric 'sites' field; got: {entry}"
         );
     }
     // The number of entries must match files_scanned.
@@ -6056,6 +6489,7 @@ fn repo_status_sidecar_includes_per_file_timings_for_small_scan() -> Result<(), 
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 /// Drift-lock: if file_timings is emitted even for the incomplete/timeout path
 /// (which would be a partial list without announcement), this test goes RED by
 /// confirming the field is null in the timeout sidecar.
@@ -6154,6 +6588,7 @@ fn repo_status_sidecar_output_bytes_present_for_completed_scan() -> Result<(), B
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 /// Drift-lock: a timeout-incomplete scan must have `output_bytes: null` in its
 /// status sidecar — no final report was written, so no byte count is available.
 /// If output_bytes is accidentally populated for an incomplete scan, this goes RED.
@@ -6269,7 +6704,7 @@ fn first_pr_reports_output_bytes_in_terminal_output() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -6277,6 +6712,7 @@ fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>
     let report_path = temp.path().join("repo.json");
     let partial_path = temp.path().join("repo.json.partial");
     let status_path = temp.path().join("repo.json.status.json");
+    let ready_path = temp.path().join("paused.ready");
 
     let child = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
         .args([
@@ -6289,11 +6725,15 @@ fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>
             report_path.as_os_str().to_os_string(),
         ])
         .env("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS", "5000")
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE",
+            ready_path.as_os_str(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_pause_ready(&ready_path)?;
     let kill_status = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
@@ -6342,7 +6782,7 @@ fn repo_sigterm_writes_interrupted_status_sidecar() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -6353,6 +6793,7 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
     let report_path = temp.path().join("repo.json");
     let partial_path = temp.path().join("repo.json.partial");
     let status_path = temp.path().join("repo.json.status.json");
+    let ready_path = temp.path().join("paused.ready");
 
     let child = Command::new(env!("CARGO_BIN_EXE_unsafe-review"))
         .args([
@@ -6368,11 +6809,15 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
             "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_AFTER_SCANNED",
             "1",
         )
+        .env(
+            "UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE",
+            ready_path.as_os_str(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    wait_for_pause_ready(&ready_path)?;
     let kill_status = Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
@@ -6432,6 +6877,7 @@ fn repo_sigterm_keeps_completed_file_partial_report() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn repo_scan_start_stub_written_before_pipeline() -> Result<(), Box<dyn Error>> {
     // Verify that <out>.status.json is written immediately after RepoStatusReporter::new,
@@ -6710,23 +7156,20 @@ fn outcome_compares_existing_json_snapshots_without_safety_claim() -> Result<(),
     let after_path = temp.path().join("after.json");
     let outcome_path = temp.path().join("outcome.json");
 
+    // Repo-scoped snapshots are complete censuses, so appearance counts.
     run_success([
-        os("check"),
+        os("repo"),
         os("--root"),
         before_fixture.as_os_str().to_os_string(),
-        os("--diff"),
-        before_fixture.join("change.diff").into_os_string(),
         os("--format"),
         os("json"),
         os("--out"),
         before_path.as_os_str().to_os_string(),
     ])?;
     run_success([
-        os("check"),
+        os("repo"),
         os("--root"),
         after_fixture.as_os_str().to_os_string(),
-        os("--diff"),
-        after_fixture.join("change.diff").into_os_string(),
         os("--format"),
         os("json"),
         os("--out"),
@@ -6872,7 +7315,7 @@ fn outcome_compares_existing_json_snapshots_without_safety_claim() -> Result<(),
     assert!(markdown.contains("not site-execution evidence"));
     assert!(markdown.contains("not calibrated precision/recall"));
     assert!(markdown.contains("not policy-ready status"));
-    assert!(markdown.contains("| 1 | 0 | 0 | 0 | 0 |"));
+    assert!(markdown.contains("| 1 | 0 | 0 | 0 | 0 | 0 |"));
     assert!(markdown.contains("raw_pointer_read"));
     assert!(markdown.contains("unsafe { ptr.cast::<Header>().read() }"));
     assert!(markdown.contains("Add or expose"));
@@ -6881,7 +7324,95 @@ fn outcome_compares_existing_json_snapshots_without_safety_claim() -> Result<(),
 }
 
 #[test]
+fn outcome_narrowed_snapshot_reports_unknown_not_introduced() -> Result<(), Box<dyn Error>> {
+    // Diff-scoped snapshots cannot confirm appearance: the same card that
+    // reads `new` from complete repo snapshots must read `unknown` here.
+    let before_fixture = fixture_root("safe_code_no_cards");
+    let after_fixture = fixture_root("raw_pointer_alignment");
+    let temp = TempDir::new("unsafe-review-outcome-narrowed-e2e")?;
+    let before_path = temp.path().join("before.json");
+    let after_path = temp.path().join("after.json");
+    let outcome_path = temp.path().join("outcome.json");
+    let markdown_path = temp.path().join("outcome.md");
+
+    run_success([
+        os("check"),
+        os("--root"),
+        before_fixture.as_os_str().to_os_string(),
+        os("--diff"),
+        before_fixture.join("change.diff").into_os_string(),
+        os("--format"),
+        os("json"),
+        os("--out"),
+        before_path.as_os_str().to_os_string(),
+    ])?;
+    run_success([
+        os("check"),
+        os("--root"),
+        after_fixture.as_os_str().to_os_string(),
+        os("--diff"),
+        after_fixture.join("change.diff").into_os_string(),
+        os("--format"),
+        os("json"),
+        os("--out"),
+        after_path.as_os_str().to_os_string(),
+    ])?;
+    run_success([
+        os("outcome"),
+        os("--before"),
+        before_path.as_os_str().to_os_string(),
+        os("--after"),
+        after_path.as_os_str().to_os_string(),
+        os("--format"),
+        os("json"),
+        os("--out"),
+        outcome_path.as_os_str().to_os_string(),
+    ])?;
+
+    let outcome = parse_json(&fs::read_to_string(&outcome_path)?)?;
+    assert_eq!(outcome["summary"]["new"], 0);
+    assert_eq!(outcome["summary"]["resolved"], 0);
+    assert_eq!(outcome["summary"]["unknown"], 1);
+    assert_eq!(outcome["reviewer_delta"]["unknown_cards"], 1);
+    assert!(
+        outcome["reviewer_delta"]["top_remaining_gaps"]
+            .as_array()
+            .is_some_and(|gaps| gaps.len() == 1),
+        "the single unknown card must stay in remaining work: {}",
+        outcome["reviewer_delta"]["top_remaining_gaps"]
+    );
+    assert!(
+        outcome["cards"]["unknown"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("did not scan"),
+        "unknown verdict must name the narrowed scope: {}",
+        outcome["cards"]["unknown"][0]["reason"]
+    );
+
+    run_success([
+        os("outcome"),
+        os("--before"),
+        before_path.as_os_str().to_os_string(),
+        os("--after"),
+        after_path.as_os_str().to_os_string(),
+        os("--format"),
+        os("markdown"),
+        os("--out"),
+        markdown_path.as_os_str().to_os_string(),
+    ])?;
+    let markdown = fs::read_to_string(&markdown_path)?;
+    assert!(markdown.contains("| 0 | 0 | 0 | 0 | 1 | 0 |"));
+    assert!(markdown.contains("- Unknown cards: 1"));
+
+    Ok(())
+}
+
+#[test]
 fn check_json_imports_witness_receipts_without_hiding_guard_gaps() -> Result<(), Box<dyn Error>> {
+    // The committed receipted fixture carries an unbound legacy receipt: it
+    // must stay visible with the reason it cannot count as current evidence
+    // while the static guard gap stays open.
     let fixture = fixture_root("raw_pointer_alignment_receipted");
 
     let json = run_success([
@@ -6902,13 +7433,13 @@ fn check_json_imports_witness_receipts_without_hiding_guard_gaps() -> Result<(),
         card["witness"]
             .as_str()
             .unwrap_or("")
-            .contains("Imported miri receipt")
+            .contains("cannot be shown to apply to the current subject")
     );
     assert!(
         card["witness"]
             .as_str()
             .unwrap_or("")
-            .contains("expires_at: 2099-12-31")
+            .contains("unbound legacy receipt")
     );
     let missing = card["missing"]
         .as_array()
@@ -6918,7 +7449,7 @@ fn check_json_imports_witness_receipts_without_hiding_guard_gaps() -> Result<(),
             .unwrap_or("")
             .contains("Missing visible local guard")
     }));
-    assert!(!missing.iter().any(|item| {
+    assert!(missing.iter().any(|item| {
         item.as_str()
             .unwrap_or("")
             .contains("No witness receipt imported")
@@ -6929,11 +7460,314 @@ fn check_json_imports_witness_receipts_without_hiding_guard_gaps() -> Result<(),
     assert!(
         obligations
             .iter()
-            .all(|evidence| evidence["witness"]["present"] == true)
+            .all(|evidence| evidence["witness"]["present"] == false)
     );
+    assert!(obligations.iter().all(|evidence| {
+        evidence["witness"]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unbound legacy receipt")
+    }));
     assert!(obligations.iter().any(|evidence| {
         evidence["key"] == "alignment" && evidence["discharge"]["present"] == false
     }));
+
+    Ok(())
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+// #2273 first-PR consumer proof: a receipt bound to the current subject
+// imports as applicable on a clean tree at the same revision; moving the
+// revision and then dirtying the tree makes the same receipt stale and then
+// unknown, without ever upgrading witness coverage.
+#[test]
+fn bound_receipt_imports_when_applicable_and_goes_stale_on_context_change()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-receipt-applicability-e2e")?;
+    let root = temp.path().join("fixture root");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &root)?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["config", "user.name", "receipt e2e"])?;
+    git(&root, &["config", "user.email", "receipt@example.test"])?;
+    // The receipt store is ignored so saved receipts do not dirty the tree
+    // they evidence; any other change still reports dirty.
+    fs::write(root.join(".gitignore"), ".unsafe-review/\n")?;
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-qm", "fixture base"])?;
+    let head = git(&root, &["rev-parse", "HEAD"])?;
+    let head = head.trim().to_string();
+
+    let check = || -> Result<Value, Box<dyn Error>> {
+        let output = run_success_in_dir(
+            [
+                os("check"),
+                os("--root"),
+                os("."),
+                os("--diff"),
+                os("change.diff"),
+                os("--format"),
+                os("json"),
+            ],
+            &root,
+        )?;
+        parse_json(&stdout_text(&output)?)
+    };
+
+    let baseline = check()?;
+    assert_eq!(baseline["summary"]["cards"], 1);
+    let card = &baseline["cards"][0];
+    let card_id = json_str(&card["id"], "cards[0].id")?.to_string();
+    let family = json_str(&card["operation_family"], "cards[0].operation_family")?.to_string();
+    let owner = json_str(&card["site"]["owner"], "cards[0].site.owner")?.to_string();
+    // The JSON projection renders a missing owner as the UNKNOWN_OWNER
+    // placeholder; capture hashes the empty string in that case.
+    let owner = if owner == "unknown" { "" } else { &owner }.to_string();
+    let file = json_str(&card["site"]["file"], "cards[0].site.file")?.to_string();
+    let snippet = json_str(&card["site"]["snippet"], "cards[0].site.snippet")?.to_string();
+    let command = json_str(&card["verify_commands"][0], "cards[0].verify_commands[0]")?.to_string();
+    assert!(
+        card["missing"]
+            .as_array()
+            .ok_or("missing should be an array")?
+            .iter()
+            .any(|item| {
+                item.as_str()
+                    .unwrap_or("")
+                    .contains("No witness receipt imported")
+            }),
+        "baseline must show the witness gap before any receipt exists"
+    );
+
+    // Record a bound receipt mirroring the analyzed card: same canonical
+    // subject facts, same scope, same revision, clean tree, complete
+    // capture, and the invocation digest of the routed command.
+    let invocation = parse_command_line(&command)
+        .map_err(|err| format!("parse routed command failed: {err}"))?;
+    let recorded = SubjectBinding {
+        subject_digest: SubjectBinding::digest_subject_for(
+            &card_id, &family, &owner, &file, &snippet,
+        ),
+        invocation_digest: Some(invocation.digest()),
+        scope: Some("diff".to_string()),
+        head_commit: Some(head),
+        repo_dirty: Some(false),
+        workdir: None,
+        output_digest: None,
+        captured_complete: Some(true),
+        tool_version: None,
+    };
+    let command_hash = WitnessReceipt::command_hash(&command);
+    let receipt = serde_json::json!({
+        "schema_version": "0.1",
+        "card_id": card_id,
+        "tool": "miri",
+        "strength": "ran",
+        "author": "e2e/applicability",
+        "recorded_at": "2026-05-18T00:00:00Z",
+        "expires_at": "2099-12-31",
+        "summary": "e2e bound miri receipt",
+        "command": command,
+        "command_hash": command_hash,
+        "limitations": ["e2e only"],
+        "verdict": "not_reproduced",
+        "subject": recorded,
+    });
+    let receipt_dir = root.join(".unsafe-review").join("receipts");
+    fs::create_dir_all(&receipt_dir)?;
+    fs::write(
+        receipt_dir.join("miri.json"),
+        serde_json::to_string_pretty(&receipt)?,
+    )?;
+
+    // Applicable on the clean tree at the same revision: witness imports.
+    let applicable = check()?;
+    let witness = applicable["cards"][0]["witness"]
+        .as_str()
+        .ok_or("witness should render as a string")?;
+    assert!(
+        witness.contains("Imported miri receipt"),
+        "applicable receipt must import: {witness}"
+    );
+
+    // Dirty the tree without committing: clean-tree provenance is gone, so
+    // the receipt is unknown and still upgrades nothing.
+    fs::write(
+        root.join("Cargo.toml"),
+        fs::read_to_string(root.join("Cargo.toml"))? + "# dirty\n",
+    )?;
+    let dirty = check()?;
+    let witness = dirty["cards"][0]["witness"]
+        .as_str()
+        .ok_or("witness should render as a string")?;
+    assert!(
+        witness.contains("cannot be shown to apply") && witness.contains("clean-tree provenance"),
+        "dirty tree must report the unknown reason: {witness}"
+    );
+
+    // Move the revision under the receipt with an unrelated commit: the
+    // same receipt is now stale and must not upgrade coverage.
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-qm", "context change"])?;
+    let stale = check()?;
+    let witness = stale["cards"][0]["witness"]
+        .as_str()
+        .ok_or("witness should render as a string")?;
+    assert!(
+        witness.contains("stale") && witness.contains("source revision changed"),
+        "moved revision must report the stale reason: {witness}"
+    );
+    assert!(
+        stale["cards"][0]["missing"]
+            .as_array()
+            .ok_or("missing should be an array")?
+            .iter()
+            .any(|item| {
+                item.as_str()
+                    .unwrap_or("")
+                    .contains("No witness receipt imported")
+            }),
+        "stale receipt must leave the witness gap open"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn confirm_live_override_receipt_flows_through_import_as_unknown() -> Result<(), Box<dyn Error>> {
+    // #2273 AC8 live round trip: the receipt is genuinely executed by
+    // confirm, not hand-mirrored. The --command override helper is the
+    // only live-executable shape (the routed cargo-miri verification is
+    // not e2e-runnable), so the import consumer must report it unknown
+    // with the invocation-mismatch reason while the gap stays open.
+    let temp = TempDir::new("unsafe-review-live-receipt-e2e")?;
+    let root = temp.path().join("fixture root");
+    copy_dir_all(&fixture_root("raw_pointer_alignment"), &root)?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["config", "user.name", "receipt e2e"])?;
+    git(&root, &["config", "user.email", "receipt@example.test"])?;
+    // The receipt store and helper build artifacts are ignored so saved
+    // receipts and the harness binary do not dirty the tree they evidence.
+    fs::write(
+        root.join(".gitignore"),
+        ".unsafe-review/\nmiri_confirm_helper*\n",
+    )?;
+    build_confirm_helper(&root)?;
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-qm", "fixture base"])?;
+
+    // Repo scope on both sides: confirm records scope repo, and the
+    // re-review must derive the same current scope.
+    let review = || -> Result<Value, Box<dyn Error>> {
+        let output = run_success_in_dir(
+            [
+                os("repo"),
+                os("--root"),
+                os("."),
+                os("--format"),
+                os("json"),
+            ],
+            &root,
+        )?;
+        parse_json(&stdout_text(&output)?)
+    };
+
+    let baseline = review()?;
+    assert_eq!(baseline["summary"]["cards"], 1);
+    let card_id = json_str(&baseline["cards"][0]["id"], "cards[0].id")?.to_string();
+    assert!(
+        !baseline["cards"][0]["witness"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Imported"),
+        "baseline must show the witness gap before any receipt exists"
+    );
+
+    // Forward slashes: parse_command_line consumes backslashes as
+    // escapes, so the Windows `.\` helper prefix never survives parsing.
+    let command_text = format!(
+        "./miri_confirm_helper{} success",
+        std::env::consts::EXE_SUFFIX
+    );
+    let receipt_path = temp.path().join("live receipt.json");
+    run_success_in_dir(
+        vec![
+            os("confirm"),
+            os("--root"),
+            os("."),
+            os("--allow-heavy"),
+            os("--author"),
+            os("e2e/live-receipt"),
+            os("--expires-at"),
+            os("2027-12-31"),
+            os("--command"),
+            OsString::from(&command_text),
+            os("--out"),
+            receipt_path.as_os_str().to_os_string(),
+            OsString::from(&card_id),
+        ],
+        &root,
+    )?;
+
+    // The executed receipt binds the real observation: invocation digest
+    // of the command that ran, complete capture, repo scope.
+    let receipt: WitnessReceipt = serde_json::from_str(&fs::read_to_string(&receipt_path)?)?;
+    assert_eq!(receipt.card_id, card_id);
+    let executed = parse_command_line(&command_text)
+        .map_err(|err| format!("parse executed command failed: {err}"))?;
+    let subject = receipt.subject.as_ref().ok_or("missing subject")?;
+    assert_eq!(
+        subject.invocation_digest.as_deref(),
+        Some(executed.digest().as_str()),
+        "subject must record the executed invocation digest"
+    );
+    assert_eq!(subject.captured_complete, Some(true));
+    assert_eq!(subject.scope.as_deref(), Some("repo"));
+
+    // Install the live receipt and re-review: the routed verification is
+    // a different invocation, so the import must read unknown with the
+    // invocation reason while the gap stays open and actionable.
+    let receipt_dir = root.join(".unsafe-review").join("receipts");
+    fs::create_dir_all(&receipt_dir)?;
+    fs::copy(&receipt_path, receipt_dir.join("miri.json"))?;
+    let rereview = review()?;
+    assert_eq!(rereview["summary"]["cards"], 1);
+    let card = &rereview["cards"][0];
+    let witness = card["witness"]
+        .as_str()
+        .ok_or("witness should render as a string")?;
+    assert!(
+        witness.contains("cannot be shown to apply")
+            && witness.contains("executed invocation identity is not established on both sides"),
+        "live override receipt must report the invocation reason: {witness}"
+    );
+    assert!(
+        card["missing"]
+            .as_array()
+            .ok_or("missing should be an array")?
+            .iter()
+            .any(|item| {
+                item.as_str()
+                    .unwrap_or("")
+                    .contains("No witness receipt imported")
+            }),
+        "unknown import must leave the witness gap open: {}",
+        card["missing"]
+    );
 
     Ok(())
 }
@@ -7126,8 +7960,18 @@ fn receipt_audit_reports_matching_saved_receipts_without_running_witnesses()
             .iter()
             .any(|status| status == "matched")
     );
+    // The unbound legacy receipt stays visible but explicitly not
+    // applicable: it must surface unknown_subject with the reason and
+    // never import as current evidence.
     assert!(
         receipt["statuses"]
+            .as_array()
+            .ok_or("statuses should be an array")?
+            .iter()
+            .any(|status| status == "unknown_subject")
+    );
+    assert!(
+        !receipt["statuses"]
             .as_array()
             .ok_or("statuses should be an array")?
             .iter()
@@ -7168,16 +8012,17 @@ fn receipt_audit_reports_matching_saved_receipts_without_running_witnesses()
     assert!(markdown.contains("# unsafe-review receipt audit"));
     assert!(markdown.contains("## Reviewer front panel"));
     assert!(markdown.contains("- Matched receipt metadata: 1"));
-    assert!(markdown.contains("- Receipts imported as current witness evidence: 1"));
+    assert!(markdown.contains("- Receipts imported as current witness evidence: 0"));
     assert!(markdown.contains("- Receipts without a current card match: 0 unmatched, 0 stale"));
     assert!(markdown.contains("- Problem flags: none"));
+    assert!(markdown.contains("matched, unknown_subject"));
     assert!(markdown.contains("keep matching receipt metadata attached to the review record"));
     assert!(markdown.contains("do not erase missing contracts"));
     assert!(markdown.contains("Duplicate"));
     assert!(markdown.contains("Matched target"));
     assert!(markdown.contains("Summary"));
     assert!(markdown.contains("focused fixture witness passed"));
-    assert!(markdown.contains("imports_witness_evidence, matched"));
+    assert!(markdown.contains("matched, unknown_subject"));
     assert!(markdown.contains("core/fixtures"));
     assert!(markdown.contains("2026-05-18T00:00:00Z"));
     assert!(markdown.contains("2099-12-31"));
@@ -8979,6 +9824,26 @@ fn os(value: &str) -> OsString {
     OsString::from(value)
 }
 
+/// Wait for a child process to signal it reached its test pause, instead of
+/// guessing with a fixed sleep. A fixed sleep flakes under parallel load when
+/// the child starts slowly: the signal then lands during startup and the
+/// assertions observe a different state.
+#[cfg(all(unix, debug_assertions))]
+fn wait_for_pause_ready(ready_path: &Path) -> Result<(), Box<dyn Error>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ready_path.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for paused child signal at {}",
+                ready_path.display()
+            )
+            .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 fn current_confirm_card_id(root: &Path) -> Result<String, Box<dyn Error>> {
     let output = run_success_in_dir(
         [
@@ -9036,7 +9901,8 @@ fn main() {
 
 fn confirm_helper_command(mode: &str) -> String {
     let executable = if cfg!(windows) {
-        ".\\miri_confirm_helper.exe"
+        // The no-shell command grammar treats unquoted backslashes as escapes.
+        r"'.\miri_confirm_helper.exe'"
     } else {
         "./miri_confirm_helper"
     };
@@ -9080,10 +9946,21 @@ fn single_confirm_log(log_dir: &Path) -> Result<String, Box<dyn Error>> {
     Ok(fs::read_to_string(logs[0].path())?)
 }
 
+/// Copy a fixture tree for an isolated test run.
+///
+/// `target/` directories are skipped: a parallel test run can leave a
+/// transient build-output directory inside a shared fixture source (created
+/// and removed while another test copies it), and copying it would both
+/// race and pollute the analysis input. The analyzer itself ignores
+/// `target/` under `large_repo_ignores`, so copies stay faithful without it.
+/// No fixture tracks a `target/` directory.
 fn copy_dir_all(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        if entry.file_name() == "target" {
+            continue;
+        }
         let source_path = entry.path();
         let target_path = target.join(entry.file_name());
         if source_path.is_dir() {
@@ -9092,6 +9969,26 @@ fn copy_dir_all(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
             fs::copy(&source_path, &target_path)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn copy_dir_all_skips_transient_target_dirs() -> Result<(), Box<dyn Error>> {
+    let source = TempDir::new("unsafe-review-copy-skip-source-e2e")?;
+    fs::create_dir_all(source.path().join("src"))?;
+    fs::write(source.path().join("src/lib.rs"), "pub fn f() {}\n")?;
+    fs::create_dir_all(source.path().join("target/stale"))?;
+    fs::write(source.path().join("target/stale.json"), "{}")?;
+    let dest = TempDir::new("unsafe-review-copy-skip-dest-e2e")?;
+    copy_dir_all(source.path(), dest.path())?;
+    assert!(
+        dest.path().join("src/lib.rs").is_file(),
+        "real sources must copy"
+    );
+    assert!(
+        !dest.path().join("target").exists(),
+        "transient build output must not copy"
+    );
     Ok(())
 }
 
@@ -10401,5 +11298,548 @@ diff --git a/src/a.rs b/src/a.rs\n\
         value["summary"]
     );
 
+    Ok(())
+}
+
+fn write_movement_crate(root: &Path, lib_rs: &str) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"movement-e2e\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), lib_rs)?;
+    Ok(())
+}
+
+fn analyze_movement_root(root: &Path) -> Result<unsafe_review_core::AnalyzeOutput, Box<dyn Error>> {
+    Ok(unsafe_review_core::analyze(AnalyzeInput {
+        root: root.to_path_buf(),
+        scope: Scope::Repo,
+        diff: DiffSource::NoneRepoScan,
+        mode: AnalysisMode::Repo,
+        policy: PolicyMode::Advisory,
+        include_unchanged_tests: true,
+        max_cards: None,
+    })?)
+}
+
+// #2271 PR1: base/head movement through the public core API on two analyzed
+// fixture checkouts. Mirrors the issue Sep 18 probe: a byte-identical card
+// on an unchanged line is inherited context, not a PR introduction, while a
+// genuinely new operation is introduced.
+#[test]
+fn base_head_movement_distinguishes_introduced_from_inherited() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-movement-e2e")?;
+    let base = temp.path().join("base");
+    let head = temp.path().join("head");
+    let shared = "pub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n";
+    write_movement_crate(&base, shared)?;
+    write_movement_crate(
+        &head,
+        &format!(
+            "{shared}\n// context above the new operation\npub fn peek_value(ptr: *const u32) -> u32 {{\n    unsafe {{ *ptr }}\n}}\n"
+        ),
+    )?;
+
+    let base_output = analyze_movement_root(&base)?;
+    let head_output = analyze_movement_root(&head)?;
+    assert!(!base_output.cards.is_empty(), "base must produce cards");
+    assert!(
+        head_output.cards.len() > base_output.cards.len(),
+        "head must add the new operation card"
+    );
+    let report = evaluate_base_head_movement(&base_output, &head_output);
+    assert_eq!(
+        report.summary.subjects,
+        report.subjects.len(),
+        "movement summary must reconcile with per-card entries"
+    );
+    let total = report.summary.introduced
+        + report.summary.worsened
+        + report.summary.improved
+        + report.summary.resolved
+        + report.summary.inherited
+        + report.summary.unknown;
+    assert_eq!(total, report.summary.subjects);
+
+    let introduced: Vec<&str> = report
+        .subjects
+        .iter()
+        .filter(|entry| entry.movement == SubjectMovement::Introduced)
+        .map(|entry| entry.subject.as_str())
+        .collect();
+    assert_eq!(
+        introduced.len(),
+        1,
+        "exactly the new operation must be introduced: {introduced:?}"
+    );
+    assert!(
+        introduced[0].contains("peek-value"),
+        "introduced subject must be the new operation: {}",
+        introduced[0]
+    );
+    for entry in &report.subjects {
+        if entry.subject.contains("read-header") {
+            assert_eq!(
+                entry.movement,
+                SubjectMovement::Inherited,
+                "byte-identical context card must be inherited, not introduced"
+            );
+        }
+    }
+    assert_eq!(report.summary.inherited, report.summary.subjects - 1);
+    Ok(())
+}
+
+// #2271 PR2: first-pr wires the movement evaluator over a materialized base.
+// Probe shape through the real command: a byte-identical context card on a
+// changed file is inherited, a genuinely new operation is introduced, a
+// removed operation is unknown with the removal-not-established reason (the
+// conservative no-resolved rule: a diff-scoped head cannot distinguish
+// removal from scope-gated emission), and an unchanged-file base-only card
+// is unknown with the reason. Counts reconcile exactly.
+#[test]
+fn first_pr_movement_reports_inherited_introduced_and_unknown_with_reconciled_summary()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-movement-e2e")?;
+    let repo = temp.path().join("probe");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"movement-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )?;
+    let base_lib = "pub mod legacy;\n\npub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n\npub fn read_flag(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n";
+    let legacy = "pub fn read_legacy(ptr: *const u32) -> u32 {\n    unsafe { *ptr }\n}\n";
+    fs::write(repo.join("src/lib.rs"), base_lib)?;
+    fs::write(repo.join("src/legacy.rs"), legacy)?;
+    git(&repo, &["init", "-q"])?;
+    git(&repo, &["config", "user.name", "movement e2e"])?;
+    git(&repo, &["config", "user.email", "movement@example.test"])?;
+    git(&repo, &["config", "commit.gpgsign", "false"])?;
+    git(&repo, &["config", "core.autocrlf", "false"])?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let base = base.trim().to_string();
+    let head_lib = "pub mod legacy;\n\npub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n\npub fn peek_value(ptr: *const u32) -> u32 {\n    unsafe { *ptr }\n}\n";
+    fs::write(repo.join("src/lib.rs"), head_lib)?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe head"])?;
+
+    let out_dir = temp.path().join("out");
+    let output = run_success([
+        os("first-pr"),
+        os("--root"),
+        repo.as_os_str().to_os_string(),
+        os("--base"),
+        os(&base),
+        os("--out-dir"),
+        out_dir.as_os_str().to_os_string(),
+    ])?;
+    let stdout = stdout_text(&output)?;
+
+    assert!(
+        stdout.contains(
+            "Base/head movement: introduced 1, worsened 0, improved 0, resolved 0, inherited 1, unknown 2"
+        ),
+        "stdout must carry the reconciled movement overview line; got:\n{stdout}"
+    );
+
+    let movement = parse_json(&fs::read_to_string(out_dir.join("movement.json"))?)?;
+    assert_eq!(movement["schema_version"], "movement/v1");
+    assert_eq!(movement["status"], "complete");
+    let summary = &movement["summary"];
+    assert_eq!(summary["introduced"], 1);
+    assert_eq!(summary["worsened"], 0);
+    assert_eq!(summary["improved"], 0);
+    assert_eq!(summary["resolved"], 0);
+    assert_eq!(summary["inherited"], 1);
+    assert_eq!(summary["unknown"], 2);
+    let subjects = json_array(&movement["subjects"], "movement.subjects")?;
+    assert_eq!(subjects.len(), 4, "subjects: {subjects:?}");
+    let total: u64 = [
+        "introduced",
+        "worsened",
+        "improved",
+        "resolved",
+        "inherited",
+        "unknown",
+    ]
+    .iter()
+    .map(|bucket| summary[bucket].as_u64().unwrap_or(999))
+    .sum();
+    assert_eq!(
+        total,
+        subjects.len() as u64,
+        "movement summary buckets must reconcile with per-card verdicts"
+    );
+    for subject in subjects {
+        if subject["movement"].as_str().is_none() {
+            return Err("every movement subject must carry a verdict".into());
+        }
+        if subject["reason"]
+            .as_str()
+            .is_none_or(|reason| reason.is_empty())
+        {
+            return Err("every movement subject must carry a reason".into());
+        }
+    }
+    let entry_for = |needle: &str| -> Result<&Value, Box<dyn Error>> {
+        subjects
+            .iter()
+            .find(|entry| {
+                entry["subject"]
+                    .as_str()
+                    .is_some_and(|subject| subject.contains(needle))
+            })
+            .ok_or_else(|| format!("movement.json must contain a {needle:?} subject").into())
+    };
+    assert_eq!(entry_for("peek-value")?["movement"], "introduced");
+    assert_eq!(entry_for("read-header")?["movement"], "inherited");
+    let removed = entry_for("read-flag")?;
+    assert_eq!(removed["movement"], "unknown");
+    assert!(
+        removed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("removal")),
+        "removed operation must be unknown with the removal-not-established reason; got: {}",
+        removed["reason"]
+    );
+    let gated = entry_for("read-legacy")?;
+    assert_eq!(gated["movement"], "unknown");
+    assert!(
+        gated["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "emission-gated base-only card must carry its reason"
+    );
+
+    // Head output stays intact: the diff-scoped review still reports its own cards.
+    let cards = parse_json(&fs::read_to_string(out_dir.join("cards.json"))?)?;
+    assert_eq!(cards["summary"]["cards"], 2);
+    assert!(out_dir.join("pr-summary.md").is_file());
+    assert!(out_dir.join("review-kit.json").is_file());
+    Ok(())
+}
+
+// #2271 PR2: fail-soft movement. With `--diff` input there is no base ref, so
+// no base commit can be materialized; the run reports an unknown movement
+// section naming the cause while the head output and exit path stay intact.
+#[test]
+fn first_pr_movement_reports_unknown_when_no_base_can_be_materialized() -> Result<(), Box<dyn Error>>
+{
+    let fixture = fixture_root("raw_pointer_alignment");
+    let temp = TempDir::new("unsafe-review-first-pr-movement-unknown-e2e")?;
+    let out_dir = temp.path().join("out");
+
+    let output = run_success([
+        os("first-pr"),
+        os("--root"),
+        fixture.as_os_str().to_os_string(),
+        os("--diff"),
+        fixture.join("change.diff").into_os_string(),
+        os("--out-dir"),
+        out_dir.as_os_str().to_os_string(),
+    ])?;
+    let stdout = stdout_text(&output)?;
+
+    assert!(
+        stdout.contains(
+            "Base/head movement: introduced 0, worsened 0, improved 0, resolved 0, inherited 0, unknown 1"
+        ),
+        "stdout must carry the unknown movement overview line; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("no base ref"),
+        "unknown movement line must name the cause; got:\n{stdout}"
+    );
+
+    let movement = parse_json(&fs::read_to_string(out_dir.join("movement.json"))?)?;
+    assert_eq!(movement["schema_version"], "movement/v1");
+    assert_eq!(movement["status"], "unknown");
+    assert!(
+        movement["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no base ref")),
+        "unknown section must carry the cause; got: {}",
+        movement["reason"]
+    );
+    assert_eq!(movement["summary"]["unknown"], 1);
+    assert_eq!(movement["summary"]["subjects"], 1);
+    let subjects = json_array(&movement["subjects"], "movement.subjects")?;
+    assert_eq!(subjects.len(), 1);
+    assert_eq!(subjects[0]["movement"], "unknown");
+
+    // Head output and exit path stay exactly as today.
+    let cards = parse_json(&fs::read_to_string(out_dir.join("cards.json"))?)?;
+    assert_eq!(cards["summary"]["cards"], 1);
+    assert!(out_dir.join("pr-summary.md").is_file());
+    Ok(())
+}
+
+// #2271 PR2 FIX 1: a diverged --base ref resolves through the merge base with
+// HEAD, matching the `base...HEAD` three-dot diff the head side is scoped
+// by. The head adds a new operation while a side branch off the base commit
+// strengthens the context card's contract (a Safety comment). Materializing
+// the side tip would compare a stronger-contract base against the head and
+// falsely report the base-side subject as worsened; the merge base keeps the
+// byte-identical subject inherited.
+#[test]
+fn first_pr_movement_diverged_base_uses_merge_base_not_tip() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-movement-diverged-e2e")?;
+    let repo = temp.path().join("probe");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"movement-diverged\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )?;
+    let context_lib = "pub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n";
+    fs::write(repo.join("src/lib.rs"), context_lib)?;
+    git(&repo, &["init", "-q"])?;
+    git(&repo, &["config", "user.name", "movement e2e"])?;
+    git(&repo, &["config", "user.email", "movement@example.test"])?;
+    git(&repo, &["config", "commit.gpgsign", "false"])?;
+    git(&repo, &["config", "core.autocrlf", "false"])?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let base = base.trim().to_string();
+    let head_lib = format!(
+        "{context_lib}\n// context above the new operation\npub fn peek_value(ptr: *const u32) -> u32 {{\n    unsafe {{ *ptr }}\n}}\n"
+    );
+    fs::write(repo.join("src/lib.rs"), &head_lib)?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe head"])?;
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    let head = head.trim().to_string();
+    // Fork a side branch off the base commit and advance it with a contract
+    // change the three-dot head diff never covers.
+    let previous = git(&repo, &["branch", "--show-current"])?;
+    let previous = previous.trim().to_string();
+    if previous.is_empty() {
+        return Err("fixture repo must be on a branch".into());
+    }
+    git(&repo, &["checkout", "-qb", "base-side", &base])?;
+    let side_lib = "pub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    // Safety: pointer must be valid.\n    unsafe { ptr.cast::<Header>().read() }\n}\n";
+    fs::write(repo.join("src/lib.rs"), side_lib)?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "side contract change"])?;
+    git(&repo, &["checkout", "-q", &previous])?;
+    let at = git(&repo, &["rev-parse", "HEAD"])?;
+    if at.trim() != head {
+        return Err("fixture must return to the head commit".into());
+    }
+
+    let out_dir = temp.path().join("out");
+    let output = run_success([
+        os("first-pr"),
+        os("--root"),
+        repo.as_os_str().to_os_string(),
+        os("--base"),
+        os("base-side"),
+        os("--out-dir"),
+        out_dir.as_os_str().to_os_string(),
+    ])?;
+    let stdout = stdout_text(&output)?;
+
+    assert!(
+        stdout.contains(
+            "Base/head movement: introduced 1, worsened 0, improved 0, resolved 0, inherited 1, unknown 0"
+        ),
+        "stdout must carry the reconciled movement overview line; got:\n{stdout}"
+    );
+
+    let movement = parse_json(&fs::read_to_string(out_dir.join("movement.json"))?)?;
+    assert_eq!(movement["status"], "complete");
+    let summary = &movement["summary"];
+    assert_eq!(summary["introduced"], 1);
+    assert_eq!(summary["worsened"], 0);
+    assert_eq!(summary["improved"], 0);
+    assert_eq!(summary["resolved"], 0);
+    assert_eq!(summary["inherited"], 1);
+    assert_eq!(summary["unknown"], 0);
+    let subjects = json_array(&movement["subjects"], "movement.subjects")?;
+    assert_eq!(subjects.len(), 2, "subjects: {subjects:?}");
+    let entry_for = |needle: &str| -> Result<&Value, Box<dyn Error>> {
+        subjects
+            .iter()
+            .find(|entry| {
+                entry["subject"]
+                    .as_str()
+                    .is_some_and(|subject| subject.contains(needle))
+            })
+            .ok_or_else(|| format!("movement.json must contain a {needle:?} subject").into())
+    };
+    assert_eq!(entry_for("read-header")?["movement"], "inherited");
+    assert_eq!(entry_for("peek-value")?["movement"], "introduced");
+    // The base-side subject strengthened on the diverged tip must not leak
+    // into the verdicts as a regression or an introduction.
+    for subject in subjects {
+        let verdict = subject["movement"].as_str().unwrap_or("");
+        assert!(
+            verdict != "worsened",
+            "diverged base tip must not report a worsened subject: {subject}"
+        );
+    }
+    Ok(())
+}
+
+// #2271 PR2 FIX 2: with --root at a nested crate directory, the base census
+// covers the corresponding directory under the materialized worktree so
+// root-relative subject identities match the head side. The fixture sets
+// diff.relative so the three-dot diff paths resolve under the nested root
+// (git emits repository-relative paths from a subdirectory by default, which
+// the diff-scope matcher cannot resolve there: pre-existing head-side
+// behavior outside this lane). A byte-identical context card is then
+// inherited, not introduced; without the subtree mapping the base file
+// identity carries the nested prefix and the same card reports introduced.
+#[test]
+fn first_pr_movement_subdir_root_inherits_context_card() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-first-pr-movement-subdir-e2e")?;
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("nested/src"))?;
+    fs::write(
+        repo.join("nested/Cargo.toml"),
+        "[package]\nname = \"movement-sub\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )?;
+    let context_lib = "pub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n";
+    fs::write(repo.join("nested/src/lib.rs"), context_lib)?;
+    // A top-level operation outside the requested root: the subtree base
+    // census must not see it at all.
+    fs::write(
+        repo.join("top.rs"),
+        "pub fn read_top(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    git(&repo, &["init", "-q"])?;
+    git(&repo, &["config", "user.name", "movement e2e"])?;
+    git(&repo, &["config", "user.email", "movement@example.test"])?;
+    git(&repo, &["config", "commit.gpgsign", "false"])?;
+    git(&repo, &["config", "core.autocrlf", "false"])?;
+    git(&repo, &["config", "diff.relative", "true"])?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "nested base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let base = base.trim().to_string();
+    let head_lib = format!(
+        "{context_lib}\n// context above the new operation\npub fn peek_value(ptr: *const u32) -> u32 {{\n    unsafe {{ *ptr }}\n}}\n"
+    );
+    fs::write(repo.join("nested/src/lib.rs"), &head_lib)?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "nested head"])?;
+
+    let out_dir = temp.path().join("out");
+    let output = run_success([
+        os("first-pr"),
+        os("--root"),
+        repo.join("nested").as_os_str().to_os_string(),
+        os("--base"),
+        os(&base),
+        os("--out-dir"),
+        out_dir.as_os_str().to_os_string(),
+    ])?;
+    let stdout = stdout_text(&output)?;
+
+    assert!(
+        stdout.contains(
+            "Base/head movement: introduced 1, worsened 0, improved 0, resolved 0, inherited 1, unknown 0"
+        ),
+        "stdout must carry the reconciled movement overview line; got:\n{stdout}"
+    );
+
+    let movement = parse_json(&fs::read_to_string(out_dir.join("movement.json"))?)?;
+    assert_eq!(movement["status"], "complete");
+    let summary = &movement["summary"];
+    assert_eq!(summary["introduced"], 1);
+    assert_eq!(summary["worsened"], 0);
+    assert_eq!(summary["improved"], 0);
+    assert_eq!(summary["resolved"], 0);
+    assert_eq!(summary["inherited"], 1);
+    assert_eq!(summary["unknown"], 0);
+    let subjects = json_array(&movement["subjects"], "movement.subjects")?;
+    assert_eq!(subjects.len(), 2, "subjects: {subjects:?}");
+    let entry_for = |needle: &str| -> Result<&Value, Box<dyn Error>> {
+        subjects
+            .iter()
+            .find(|entry| {
+                entry["subject"]
+                    .as_str()
+                    .is_some_and(|subject| subject.contains(needle))
+            })
+            .ok_or_else(|| format!("movement.json must contain a {needle:?} subject").into())
+    };
+    assert_eq!(entry_for("read-header")?["movement"], "inherited");
+    assert_eq!(entry_for("peek-value")?["movement"], "introduced");
+    assert!(
+        entry_for("read-top").is_err(),
+        "subjects outside the requested root must not appear: {subjects:?}"
+    );
+    Ok(())
+}
+
+// #2271 PR3: the pr terminal path projects the already-computed base/head
+// movement line additively after the unchanged ledger movement line, and
+// movement.json is written. Probe shape is reused from PR2.
+#[test]
+fn pr_movement_line_projects_base_head_summary_on_terminal_path() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-pr-movement-front-panel-e2e")?;
+    let repo = temp.path().join("probe");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"movement-probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )?;
+    let base_lib = "pub mod legacy;\n\npub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n\npub fn read_flag(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n";
+    let legacy = "pub fn read_legacy(ptr: *const u32) -> u32 {\n    unsafe { *ptr }\n}\n";
+    fs::write(repo.join("src/lib.rs"), base_lib)?;
+    fs::write(repo.join("src/legacy.rs"), legacy)?;
+    git(&repo, &["init", "-q"])?;
+    git(&repo, &["config", "user.name", "movement e2e"])?;
+    git(&repo, &["config", "user.email", "movement@example.test"])?;
+    git(&repo, &["config", "commit.gpgsign", "false"])?;
+    git(&repo, &["config", "core.autocrlf", "false"])?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let base = base.trim().to_string();
+    let head_lib = "pub mod legacy;\n\npub struct Header(u32);\n\npub fn read_header(ptr: *const u8) -> Header {\n    unsafe { ptr.cast::<Header>().read() }\n}\n\npub fn peek_value(ptr: *const u32) -> u32 {\n    unsafe { *ptr }\n}\n";
+    fs::write(repo.join("src/lib.rs"), head_lib)?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "probe head"])?;
+
+    let out_dir = temp.path().join("out");
+    let output = run_success([
+        os("pr"),
+        os("--root"),
+        repo.as_os_str().to_os_string(),
+        os("--base"),
+        os(&base),
+        os("--out-dir"),
+        out_dir.as_os_str().to_os_string(),
+    ])?;
+    let stdout = stdout_text(&output)?;
+
+    assert!(
+        stdout.contains("unsafe-review pr"),
+        "pr terminal path must render the pr front panel; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Base/head movement: introduced 1, worsened 0, improved 0, resolved 0, inherited 1, unknown 2"
+        ),
+        "pr front panel must carry the base/head movement line; got:\n{stdout}"
+    );
+    let ledger_pos = stdout.find("Movement: new ");
+    let movement_pos = stdout.find("Base/head movement:");
+    assert!(
+        ledger_pos.is_some() && movement_pos.is_some() && ledger_pos < movement_pos,
+        "pr front panel must keep the ledger movement line ahead of the additive movement line; got:\n{stdout}"
+    );
+
+    let movement = parse_json(&fs::read_to_string(out_dir.join("movement.json"))?)?;
+    assert_eq!(movement["schema_version"], "movement/v1");
+    assert_eq!(movement["status"], "complete");
+    assert_eq!(movement["summary"]["introduced"], 1);
+    assert_eq!(movement["summary"]["inherited"], 1);
+    assert_eq!(movement["summary"]["unknown"], 2);
     Ok(())
 }

@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/deferred/editor-extension.md"><img src="https://img.shields.io/badge/VS%20Code-extension%20planned-0078D4" alt="VS Code extension planned" /></a>
+  <a href="docs/editor/extension-mvp.md"><img src="https://img.shields.io/badge/VS%20Code-extension%20MVP%20in%20repo-0078D4" alt="VS Code extension MVP in repo" /></a>
   <a href="docs/deferred/editor-extension.md"><img src="https://img.shields.io/badge/Open%20VSX-planned-C160EF" alt="Open VSX extension planned" /></a>
 </p>
 
@@ -99,9 +99,10 @@ unsafe-review support
 
 `first-pr` writes the standard advisory bundle under `target/unsafe-review/`,
 including `cards.json`, `pr-summary.md`, `github-summary.md`, `cards.sarif`,
-`comment-plan.json`, `witness-plan.md`, and `lsp.json`. The full bundle is 18
-files indexed by `target/unsafe-review/review-kit.json`. It is advisory-only:
-it does not run witnesses, post comments, edit source, or enforce blocking
+`comment-plan.json`, `witness-plan.md`, and `lsp.json`. The manifest
+`target/unsafe-review/review-kit.json` indexes 18 files. The same directory
+also contains `movement.json`. The command runs in advisory mode without
+executing witnesses, posting comments, editing source, or enforcing a blocking
 policy.
 
 For the end-to-end maintainer path from first card to fix, witness receipt, and
@@ -110,12 +111,14 @@ For release-note history, see [CHANGELOG.md](CHANGELOG.md).
 
 ## Example: Review a fixture PR
 
-Run against the bundled `raw_pointer_alignment` fixture (no real diff required):
+Run against the bundled `raw_pointer_alignment` fixture. Save the example
+under the fixture so it leaves your own PR bundle intact.
 
 ```bash
 unsafe-review first-pr \
   --root fixtures/raw_pointer_alignment \
-  --diff fixtures/raw_pointer_alignment/change.diff
+  --diff fixtures/raw_pointer_alignment/change.diff \
+  --out-dir fixtures/raw_pointer_alignment/target/unsafe-review
 ```
 
 Real output (trimmed):
@@ -123,11 +126,11 @@ Real output (trimmed):
 ```text
 unsafe-review first-pr
 unsafe-review wrote an advisory PR bundle.
-- Artifact directory: target/unsafe-review
+- Artifact directory: fixtures/raw_pointer_alignment/target/unsafe-review
 - Scope: 1 ReviewCard, 1 changed file, 1 open actionable gap
 - Evidence movement: new 1, worsened 0, improved 0, resolved 0, inherited 0; scan status: complete
 Open:
-  target/unsafe-review/pr-summary.md
+  fixtures/raw_pointer_alignment/target/unsafe-review/pr-summary.md
 Top card:
   src/lib.rs:8 `raw_pointer_read`
   Class: `guard_missing`
@@ -137,8 +140,8 @@ Explain top card:
   unsafe-review explain --root fixtures/raw_pointer_alignment \
     UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1
   ... (repair queue, reviewer comments, secondary handoffs, and manual
-  ... candidates follow; the full bundle is 18 files indexed by
-  ... target/unsafe-review/review-kit.json)
+  ... candidates follow. The bundle includes 18 files indexed by
+  ... review-kit.json plus a separate movement.json file.)
 Trust boundary:
   static unsafe contract review only; not memory-safety proof, not UB-free status,
   not Miri-clean status, and not a site-execution claim unless a matching witness
@@ -172,14 +175,6 @@ document.
 > `unsafe-review` reports open review gaps; `unsafe-review+` reports
 > missing-or-weak evidence-quality findings. Both are advisory evidence
 > indicators only.
-
-Try the bundled smoke fixture:
-
-```bash
-unsafe-review first-pr \
-  --root fixtures/raw_pointer_alignment \
-  --diff fixtures/raw_pointer_alignment/change.diff
-```
 
 ## What unsafe-review produces
 
@@ -231,6 +226,7 @@ posture live in the status docs.
 
 | Area | Status source |
 |---|---|
+| Current release | [Changelog](CHANGELOG.md) (latest crates.io 0.5.0; latest GitHub Release v0.5.0 published 2026-09-17T05:57:40Z; advisory-only, 0.x.y) |
 | Support posture | [Support summary](docs/status/SUPPORT_SUMMARY.md) |
 | Claim-to-proof ledger | [Support tiers](docs/status/SUPPORT_TIERS.md) |
 | Find/fix workflow | [Find and fix UB-risk review seams](docs/FIND_AND_FIX_UB.md) |
@@ -258,14 +254,46 @@ families, and publish only seams that deserve a support promise.
 
 ## Development
 
+With rustup installed, run the checkout's CLI and verify the example bundle
+from the repository root. Cargo uses the Rust version in `rust-toolchain.toml`.
+
+```bash
+cargo run --locked -p unsafe-review -- doctor
+cargo run --locked -p unsafe-review -- first-pr \
+  --root fixtures/raw_pointer_alignment \
+  --diff fixtures/raw_pointer_alignment/change.diff \
+  --out-dir fixtures/raw_pointer_alignment/target/unsafe-review
+cargo run --locked -p xtask -- check-first-pr-artifacts \
+  fixtures/raw_pointer_alignment/target/unsafe-review
+```
+
+Open `fixtures/raw_pointer_alignment` as the workspace in VS Code to view
+the diagnostic on `src/lib.rs` with the extension installed. In that directory,
+`cargo test --locked --lib read_header -- --list` lists the test selected by
+the suggested filter without running a witness.
+
+Run the workspace checks from the repository root with the same toolchain.
+
 ```bash
 cargo fmt --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --all-targets --locked
+cargo test --workspace --doc --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo run --locked -p xtask -- check-pr
-cargo run --locked -p xtask -- check-calibration
-cargo run --locked -p xtask -- check-dogfood
+```
+
+`check-pr` includes calibration, dogfood, and a live LSP smoke test.
+
+The [VS Code extension](editors/vscode/README.md) reads the saved `lsp.json`.
+To check it locally with Node.js 22, run the following from `editors/vscode`.
+
+```bash
+npm ci
+npm run compile
+npm test
+npm run smoke:extension-host
 ```
 
 ## Documentation map
@@ -291,14 +319,15 @@ cargo run --locked -p xtask -- check-dogfood
 
 ## Fuzzing
 
-The repository includes a manual `cargo-fuzz` harness for analyzer robustness.
-It is not part of the default PR gate. See [Fuzzing](docs/FUZZING.md) for the
-harness input contract.
+The manual `cargo-fuzz` harness exercises analyzer robustness. The workspace
+toolchain can check the harness and its separate lockfile.
 
 ```bash
-cargo install cargo-fuzz
-cargo fuzz run analyze
+cargo check --locked --manifest-path fuzz/Cargo.toml --bin analyze
 ```
+
+See [Fuzzing](docs/FUZZING.md) for the pinned nightly, a bounded run, and
+the input format. Fuzzing stays outside the default PR gate.
 
 ## License
 

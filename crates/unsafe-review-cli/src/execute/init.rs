@@ -1,6 +1,8 @@
+use super::write_report;
 use crate::command::{Format, InitOptions};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,22 +26,19 @@ pub(super) fn run(options: InitOptions) -> Result<(), String> {
         fs::write(&output, format!("{json_text}\n"))
             .map_err(|err| format!("failed to write init proposal {}: {err}", output.display()))?;
         if matches!(&options.format, Format::Json) {
-            eprintln!("Proposal written: {}", output.display());
+            let _ = writeln!(io::stderr(), "Proposal written: {}", output.display());
         } else {
-            println!("Proposal written: {}", output.display());
+            write_report(|out| writeln!(out, "Proposal written: {}", output.display()))?;
         }
     }
 
     match options.format {
-        Format::Json => println!("{json_text}"),
-        Format::Human => print_human(&proposal),
-        other => {
-            return Err(format!(
-                "unsafe-review init does not support output format {other:?}"
-            ));
-        }
+        Format::Json => write_report(|out| writeln!(out, "{json_text}")),
+        Format::Human => write_report(|out| write_human(out, &proposal)),
+        other => Err(format!(
+            "unsafe-review init does not support output format {other:?}"
+        )),
     }
-    Ok(())
 }
 
 fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> {
@@ -52,18 +51,19 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
     // Inspection always retains the native canonical identity. Windows command
     // spelling must round-trip before it can identify a repository or output.
     let root = resolved_root.as_path();
-    let root_text = init_path_text(root).ok().filter(|text| {
+    let root_text = super::handoff::path_text(root).ok().filter(|text| {
         !cfg!(windows) || fs::canonicalize(text).is_ok_and(|candidate| candidate == resolved_root)
     });
     let command_root = root_text.as_deref().map(Path::new);
-    let command_path =
-        |relative: &str| command_root.and_then(|root| init_path_text(&root.join(relative)).ok());
+    let command_path = |relative: &str| {
+        command_root.and_then(|root| super::handoff::path_text(&root.join(relative)).ok())
+    };
 
     let git_root = git_output(root, &["rev-parse", "--show-toplevel"]);
     let git_checkout =
         git_output(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
     let base_ref = detect_base_ref(root);
-    let root_arg = root_text.as_deref().map(init_shell_arg);
+    let root_arg = root_text.as_deref().map(super::handoff::shell_arg);
     let artifact_dir = command_path("target/unsafe-review");
     let badge_dir = command_path("badges");
     let baseline_ledger = command_path("policy/unsafe-review-baseline.toml");
@@ -75,7 +75,7 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
             .map(|(root_arg, ledger)| {
                 format!(
                     "unsafe-review baseline init --root {root_arg} --out {}",
-                    init_shell_arg(ledger)
+                    super::handoff::shell_arg(ledger)
                 )
             });
     let first_pr = base_ref
@@ -85,8 +85,8 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
         .map(|((base, root_arg), artifacts)| {
             format!(
                 "unsafe-review pr --root {root_arg} --base {} --out-dir {}",
-                init_shell_arg(base),
-                init_shell_arg(artifacts)
+                super::handoff::shell_arg(base),
+                super::handoff::shell_arg(artifacts)
             )
         });
     let command_prerequisite = root_text.is_none().then_some(
@@ -233,7 +233,7 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
                 "kind": "badge",
                 "status": "optional_snippet",
                 "command": root_arg.as_deref().zip(badge_dir.as_deref()).map(|(root_arg, badges)| {
-                    format!("unsafe-review badges --root {root_arg} --out {}", init_shell_arg(badges))
+                    format!("unsafe-review badges --root {root_arg} --out {}", super::handoff::shell_arg(badges))
                 }),
                 "snippet": "[![unsafe-review](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FOWNER%2FREPO%2Fmain%2Fbadges%2Funsafe-review.json)](docs/BADGE_POLICY.md)",
                 "reason": "Badge output is a numeric projection of review evidence, not a safety or UB-free claim; replace OWNER/REPO only after choosing a checked-in refresh path."
@@ -278,41 +278,6 @@ fn build_proposal(root: &Path, out_dir: Option<&Path>) -> Result<Value, String> 
     }))
 }
 
-fn init_path_text(path: &Path) -> Result<String, String> {
-    let text = path.to_str().ok_or_else(|| {
-        format!(
-            "init cannot represent this path in a command: {}",
-            path.display()
-        )
-    })?;
-    if cfg!(windows) {
-        // canonicalize adds the Windows extended-path prefix. Normal drive/UNC
-        // spelling is copyable in PowerShell and accepted by Git and the CLI.
-        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-        if let Some(unc) = text.strip_prefix("UNC\\") {
-            Ok(format!("//{}", unc.replace('\\', "/")))
-        } else {
-            Ok(text.replace('\\', "/"))
-        }
-    } else {
-        Ok(text.to_string())
-    }
-}
-
-fn init_shell_arg(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':')
-        })
-    {
-        value.to_string()
-    } else if cfg!(windows) {
-        format!("'{}'", value.replace('\'', "''"))
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 fn file_proposal(
     root: &Path,
     command_root: Option<&Path>,
@@ -341,7 +306,7 @@ fn file_proposal(
     let diff = proposal_diff(relative, existing.as_deref(), content);
     json!({
         "path": relative,
-        "absolute_path": command_root.and_then(|root| init_path_text(&root.join(relative)).ok()),
+        "absolute_path": command_root.and_then(|root| super::handoff::path_text(&root.join(relative)).ok()),
         "exists": exists,
         "status": status,
         "operation": if status == "create" { "create" } else { "review_before_update" },
@@ -517,125 +482,141 @@ fn nearest_existing(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn print_human(proposal: &Value) {
-    println!("unsafe-review init");
-    println!("Mode: preview-only; repository changes: none");
-    println!(
+fn write_human(writer: &mut dyn io::Write, proposal: &Value) -> io::Result<()> {
+    writeln!(writer, "unsafe-review init")?;
+    writeln!(writer, "Mode: preview-only; repository changes: none")?;
+    writeln!(
+        writer,
         "Root: {}",
         proposal["root"]
             .as_str()
             .unwrap_or_else(|| { proposal["root_display"].as_str().unwrap_or("(unavailable)") })
-    );
-    println!();
-    println!("Proposed files:");
+    )?;
+    writeln!(writer)?;
+    writeln!(writer, "Proposed files:")?;
     if let Some(files) = proposal["proposed_files"].as_array() {
         for file in files {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]",
                 file["path"].as_str().unwrap_or("unknown"),
                 file["status"].as_str().unwrap_or("unknown")
-            );
-            println!("  reason: {}", file["reason"].as_str().unwrap_or(""));
-            println!("  rollback: {}", file["rollback"].as_str().unwrap_or(""));
-            println!("  diff:");
+            )?;
+            writeln!(
+                writer,
+                "  reason: {}",
+                file["reason"].as_str().unwrap_or("")
+            )?;
+            writeln!(
+                writer,
+                "  rollback: {}",
+                file["rollback"].as_str().unwrap_or("")
+            )?;
+            writeln!(writer, "  diff:")?;
             if let Some(diff) = file["diff"].as_str() {
                 if diff.is_empty() {
-                    println!("    (no change)");
+                    writeln!(writer, "    (no change)")?;
                 } else {
                     for line in diff.lines() {
-                        println!("    {line}");
+                        writeln!(writer, "    {line}")?;
                     }
                 }
             }
-            println!("  proposed content:");
+            writeln!(writer, "  proposed content:")?;
             if let Some(content) = file["content"].as_str() {
                 for line in content.lines() {
-                    println!("    {line}");
+                    writeln!(writer, "    {line}")?;
                 }
             }
         }
     }
-    println!();
-    println!("Commands:");
+    writeln!(writer)?;
+    writeln!(writer, "Commands:")?;
     if let Some(command) = proposal["commands"]["doctor"].as_str() {
-        println!("- Doctor: {command}");
+        writeln!(writer, "- Doctor: {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- Doctor: unavailable. {}",
             proposal["commands"]["command_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
     if let Some(command) = proposal["commands"]["first_pr"].as_str() {
-        println!("- First PR: {command}");
+        writeln!(writer, "- First PR: {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- First PR: requires input. {}",
             proposal["commands"]["first_pr_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
     if let Some(command) = proposal["commands"]["review_baseline_separately"].as_str() {
-        println!("- Baseline (separate, explicit): {command}");
+        writeln!(writer, "- Baseline (separate, explicit): {command}")?;
     } else {
-        println!(
+        writeln!(
+            writer,
             "- Baseline (separate, explicit): unavailable. {}",
             proposal["commands"]["command_prerequisite"]
                 .as_str()
                 .unwrap_or("")
-        );
+        )?;
     }
-    println!();
-    println!("Recommendations:");
+    writeln!(writer)?;
+    writeln!(writer, "Recommendations:")?;
     if let Some(recommendations) = proposal["recommendations"].as_array() {
         for recommendation in recommendations {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]: {}",
                 recommendation["kind"].as_str().unwrap_or("unknown"),
                 recommendation["status"].as_str().unwrap_or("unknown"),
                 recommendation["reason"].as_str().unwrap_or("")
-            );
+            )?;
             if let Some(command) = recommendation["command"].as_str() {
-                println!("  command: {command}");
+                writeln!(writer, "  command: {command}")?;
             }
             if let Some(snippet) = recommendation["snippet"].as_str() {
-                println!("  snippet: {snippet}");
+                writeln!(writer, "  snippet: {snippet}")?;
             }
             if let Some(artifact) = recommendation["artifact"].as_str() {
-                println!("  artifact: {artifact}");
+                writeln!(writer, "  artifact: {artifact}")?;
             }
         }
     }
-    println!();
-    println!("External dependencies:");
+    writeln!(writer)?;
+    writeln!(writer, "External dependencies:")?;
     if let Some(dependencies) = proposal["external_dependencies"].as_array() {
         for dependency in dependencies {
-            println!(
+            writeln!(
+                writer,
                 "- {} [{}]: {}",
                 dependency["name"].as_str().unwrap_or("unknown"),
                 dependency["status"].as_str().unwrap_or("unknown"),
                 dependency["reason"].as_str().unwrap_or("")
-            );
+            )?;
         }
     }
-    println!();
-    println!("Warnings:");
+    writeln!(writer)?;
+    writeln!(writer, "Warnings:")?;
     if let Some(warnings) = proposal["warnings"].as_array() {
         if warnings.is_empty() {
-            println!("- none detected");
+            writeln!(writer, "- none detected")?;
         } else {
             for warning in warnings {
-                println!("- [{}] {}", warning["code"], warning["message"]);
+                writeln!(writer, "- [{}] {}", warning["code"], warning["message"])?;
             }
         }
     }
-    println!();
-    println!("Trust boundary: {}", proposal["trust_boundary"]);
-    println!(
+    writeln!(writer)?;
+    writeln!(writer, "Trust boundary: {}", proposal["trust_boundary"])?;
+    writeln!(
+        writer,
         "Review the JSON proposal for complete fields, recommendations, and non-claims before applying anything."
-    );
+    )
 }
 
 #[cfg(test)]

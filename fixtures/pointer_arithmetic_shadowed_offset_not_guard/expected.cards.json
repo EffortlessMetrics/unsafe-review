@@ -42,7 +42,7 @@
         "reach": {
           "present": true,
           "state": "present",
-          "summary": "1 related test file(s) mention owner `ctrl`"
+          "summary": "1 related test file mentions owner `ctrl`"
         },
         "witness": {
           "present": false,
@@ -53,7 +53,7 @@
     ],
     "contract": "Nearby `SAFETY:` comment was detected",
     "discharge": "No visible local guard detected",
-    "reach": "1 related test file(s) mention owner `ctrl`",
+    "reach": "1 related test file mentions owner `ctrl`",
     "witness": "No imported witness receipt was found",
     "witness_routes": [
       {
@@ -69,8 +69,15 @@
         "required": false
       }
     ],
+    "related_tests": [
+      {
+        "name": "ctrl_shadows_checked_index",
+        "file": "src/lib.rs",
+        "line": 28
+      }
+    ],
     "missing": [
-      "Missing visible local guard for inferred safety obligations",
+      "Missing visible local guard for inferred safety obligations: `debug_assert!` documents the intended invariant in debug builds, but it is not release-runtime guard evidence. Add an executable guard, witness receipt, or focused test reach.",
       "No witness receipt imported for this card"
     ],
     "next_action": "Add or expose the local guard that discharges the `pointer_arithmetic` safety obligation.",
@@ -105,7 +112,7 @@
     "coverage": {
       "contract_coverage": "present",
       "guard_coverage": "missing",
-      "test_reach_coverage": "missing",
+      "test_reach_coverage": "present",
       "witness_receipt_coverage": "missing",
       "manual_context": "absent",
       "baseline_state": "new",

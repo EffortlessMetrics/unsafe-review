@@ -3,7 +3,9 @@ use super::text_detection::{LineCommentState, line_for_text_detection};
 use super::{
     ScannedSite, contains_any, context_slice, first_non_ws_column, one_line, visibility_for_snippet,
 };
-use crate::domain::{OperationFamily, SourceLocation, UnsafeOperation, UnsafeSite, UnsafeSiteKind};
+use crate::domain::{
+    OperationFamily, SourceLocation, SourceRole, UnsafeOperation, UnsafeSite, UnsafeSiteKind,
+};
 use crate::input::diff::DiffIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -47,9 +49,13 @@ pub(super) fn detect_panic_from_safe_js_sites(
             if has_sign_or_range_guard(&owner_lines, sink_idx, source_binding.as_deref(), sink) {
                 continue;
             }
-            if !panic_from_safe_js_changed(diff, repo_mode, rel, sink) {
+            let Some(selection) = super::site_selection(
+                diff,
+                rel,
+                panic_from_safe_js_changed(diff, repo_mode, rel, sink),
+            ) else {
                 continue;
-            }
+            };
 
             let raw = lines[sink.idx];
             let context_before = context_before_site(lines, sink.idx);
@@ -59,6 +65,7 @@ pub(super) fn detect_panic_from_safe_js_sites(
                 (sink.idx + 8).min(lines.len()),
             );
             sites.push(ScannedSite {
+                selection,
                 site: UnsafeSite {
                     location: SourceLocation::new(
                         rel.clone(),
@@ -71,13 +78,16 @@ pub(super) fn detect_panic_from_safe_js_sites(
                     public_api_surface: false,
                     changed: true,
                     snippet: sink.text.clone(),
+                    role: SourceRole::Unknown,
                 },
                 operation: UnsafeOperation {
                     family: OperationFamily::PanicFromSafeJs,
                     expression: panic_from_safe_js_expression(sink, source_binding.as_deref()),
+                    bound_name: None,
                 },
                 context_before,
                 context_after,
+                callee_target_feature: None,
             });
         }
     }

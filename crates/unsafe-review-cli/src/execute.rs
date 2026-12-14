@@ -2,8 +2,9 @@ use crate::command::{
     BaselineAddOptions, BaselineCommand, BaselineInitOptions, BaselineRefreshOptions,
     BaselineStatusOptions, CandidateCommand, CandidateImportOptions, CandidateLintOptions,
     CandidateListOptions, CandidateNewOptions, CandidateWitnessPlanOptions, CheckOptions, Command,
-    ContextQuery, DiffInput, ExternalPrSetupOptions, FirstPrOptions, Format, OutcomeOptions,
-    ReceiptTemplateOptions, RepoOptions, SavedOutputReceiptOptions, SubcommandHelpTarget,
+    ContextQuery, DiffInput, EnvFeatureSelect, ExternalPrSetupOptions, FirstPrOptions, Format,
+    OutcomeOptions, ReceiptTemplateOptions, RepoOptions, SavedOutputReceiptOptions,
+    SubcommandHelpTarget,
 };
 use serde_json::json;
 #[cfg(unix)]
@@ -11,7 +12,7 @@ use signal_hook::consts::signal::{SIGINT, SIGTERM};
 #[cfg(unix)]
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::{Arc, Mutex};
@@ -19,45 +20,115 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use unsafe_review_core::{
-    AnalysisMode, AnalyzeInput, AnalyzeOutput, CardId, CargoCarefulReceiptInput,
-    ConcurrencyReceiptInput, DiffSource, DiscoveryOptions, MiriReceiptInput, PolicyMode,
-    ProofReceiptInput, Provenance, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason,
-    SanitizerReceiptInput, ScanCost, Scope, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
-    analyze, analyze_with_discovery, analyze_with_discovery_and_repo_events,
+    AnalysisAperture, AnalysisMode, AnalyzeInput, AnalyzeOutput, ApertureConfigurationInput,
+    CardConfiguration, CardId, CargoCarefulReceiptInput, CfgInputs, ConcurrencyReceiptInput,
+    ConfigurationArgs, DiffSource, DiscoveryOptions, EnvDiscoverOptions, EnvironmentSource,
+    ImpactInventory, ImpactSubject, MiriReceiptInput, PolicyMode, ProofReceiptInput, Provenance,
+    RepoScanStatus, RepoStopReason, SanitizerReceiptInput, ScanCost, Scope,
+    StageConfigurationInput, StageInventory, WITNESS_RECEIPT_SCHEMA_VERSION, WitnessReceipt,
+    analyze, analyze_with_discovery, analyze_with_discovery_and_progress,
+    analyze_with_discovery_and_repo_events, assemble_aperture, assemble_stage_inventory,
     audit_witness_receipts, baseline_add, baseline_init, baseline_init_preview,
-    baseline_refresh_preview, baseline_status, collect_context_range, compare_outcome_json,
-    discover_repo_files, evaluate_policy_report, evaluate_policy_report_from_output,
-    lint_manual_candidate_text, load_manual_candidates, manual_candidate_implementer_handoff,
-    new_manual_candidate_skeleton, read_manual_candidate, render_badge_jsons,
+    baseline_refresh_preview, baseline_status, changed_lines_in_diff, collect_context_range,
+    compare_outcome_json, discover_environment, discover_repo_files, evaluate_configurations,
+    evaluate_policy_report, evaluate_policy_report_from_output, lint_manual_candidate_text,
+    load_manual_candidates, manual_candidate_implementer_handoff, new_manual_candidate_skeleton,
+    read_manual_candidate, relate_same_owner, render_aperture_human, render_badge_jsons,
     render_baseline_refresh_human, render_baseline_refresh_json, render_baseline_status_human,
-    render_baseline_status_json, render_comment_plan, render_gate_manifest,
-    render_gate_manifest_repo, render_github_summary, render_human, render_human_short,
-    render_json, render_json_with_provenance, render_lsp, render_manual_candidate_witness_plan,
-    render_markdown, render_outcome_json, render_outcome_markdown, render_policy_report_json,
+    render_baseline_status_json, render_comment_plan, render_configuration_human,
+    render_gate_manifest, render_gate_manifest_repo, render_github_summary, render_human,
+    render_human_short, render_impact_human, render_json, render_json_with_provenance,
+    render_json_with_sections, render_lsp, render_manual_candidate_witness_plan, render_markdown,
+    render_outcome_json, render_outcome_markdown, render_policy_report_json,
     render_policy_report_markdown, render_pr_summary, render_receipt_audit_json,
-    render_receipt_audit_markdown, render_repair_queue, render_sarif,
-    render_usefulness_telemetry_with_cost, render_witness_plan, validate_witness_receipts,
+    render_receipt_audit_markdown, render_repair_queue, render_sarif, render_stages_human,
+    render_usefulness_telemetry_with_cost, render_witness_plan, summarize_configurations,
+    validate_witness_receipts,
 };
 
+mod agent;
+mod base_materialization;
 mod card_lookup;
 mod confirm;
+mod environment;
 mod first_pr;
+use unsafe_review_core::handoff;
 mod init;
+mod movement_section;
+mod scope;
+mod work;
 
 const NO_CHANGED_GAPS_MESSAGE: &str = "No changed unsafe-review gaps were found.";
+
+/// Fail closed when a diff-scoped run resolved none of its changed Rust files
+/// under the analysis root: emitting "no gaps found" over unscanned content
+/// is the wrong-root footgun, not a clean review. A partially resolved scope
+/// proceeds, but the missing files are returned for a loud warning so the
+/// narrowed scope cannot pass unnoticed.
+fn check_unresolved_diff_scope(output: &AnalyzeOutput) -> Result<Option<String>, String> {
+    let mut missing: Vec<String> = output
+        .unresolved_diff_files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    missing.sort();
+    let mut refused: Vec<String> = output
+        .rejected_diff_files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    refused.sort();
+    // Hostile refusals (traversal, absolute, symlink-escaping paths) keep the
+    // #1883 exit-0 contract: they are reported, never resolved, and never fail
+    // the run. Only innocent absences can trigger the wrong-root error.
+    if !refused.is_empty() && missing.is_empty() {
+        return Ok(Some(format!(
+            "warning: refused hostile diff paths (never resolved by design): {}",
+            refused.join(", "),
+        )));
+    }
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    if output.summary.changed_rust_files > 0 && output.diff_scoped_files.is_empty() {
+        return Err(format!(
+            "none of the {} changed Rust {} in the diff resolve under --root {} ({}); refusing to emit an empty review over unscanned content. Point --root at the tree containing the reviewed files, usually the PR head checkout",
+            output.summary.changed_rust_files,
+            if output.summary.changed_rust_files == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            output.root.display(),
+            missing.join(", "),
+        ));
+    }
+    let mut warning = format!(
+        "warning: {}/{} changed Rust files not found under --root {} and were not scanned: {}. The review covers only the resolved files",
+        missing.len(),
+        output.summary.changed_rust_files,
+        output.root.display(),
+        missing.join(", "),
+    );
+    if !refused.is_empty() {
+        warning.push_str(&format!(
+            "; refused hostile paths (never resolved by design): {}",
+            refused.join(", "),
+        ));
+    }
+    Ok(Some(warning))
+}
 const NO_CHANGED_GAPS_LIMITATION: &str =
     "This does not prove the repo safe, UB-free, Miri-clean, or that any unsafe site executed.";
 const FIRST_RUN_TRUST_BOUNDARY: &str = "static unsafe contract review only; not memory-safety proof, not UB-free status, not Miri-clean status, and not a site-execution claim unless a matching witness receipt says so.";
 
 /// Shared exit-code contract footer for the top-level and review-command helps.
 /// Exit codes are part of the scripting contract: agents branch on 0/1/2.
-fn print_exit_code_footer() {
-    println!("Exit codes:");
-    println!("  0  ran to completion: clean, or advisory findings (advisory policy default)");
-    println!("  1  ran to completion: no-new-debt policy found new or worsened coverage gaps");
-    println!("  2  tool did not complete a review: usage, input/IO, or internal error");
-    println!();
-}
+const EXIT_CODE_FOOTER: &str = "Exit codes:
+  0  ran to completion: clean, or advisory findings (advisory policy default)
+  1  ran to completion: no-new-debt policy found new or worsened coverage gaps
+  2  tool did not complete a review: usage, input/IO, or internal error
+";
 type FirstPrRenderer = fn(&AnalyzeOutput) -> String;
 
 const REVIEW_KIT_ARTIFACT: &str = "review-kit.json";
@@ -67,6 +138,7 @@ const RECEIPT_AUDIT_JSON_ARTIFACT: &str = "receipt-audit.json";
 const POLICY_REPORT_JSON_ARTIFACT: &str = "policy-report.json";
 const POLICY_REPORT_MARKDOWN_ARTIFACT: &str = "policy-report.md";
 const MANUAL_CANDIDATES_ARTIFACT: &str = "manual-candidates.json";
+const MOVEMENT_JSON_ARTIFACT: &str = "movement.json";
 const MANUAL_REPAIR_QUEUE_ARTIFACT: &str = "manual-repair-queue.json";
 const TOKMD_PACKETS_ARTIFACT: &str = "tokmd-packets.json";
 const USEFULNESS_TELEMETRY_ARTIFACT: &str = "usefulness-telemetry.json";
@@ -80,6 +152,11 @@ const FIRST_PR_RENDERED_ARTIFACTS: [(&str, FirstPrRenderer); 8] = [
     ("lsp.json", render_lsp),
     ("repair-queue.json", render_repair_queue),
 ];
+/// Bundle artifact filenames for `first-pr`, exposed so argument parsing can
+/// reject a `--latency-out` destination that would overwrite one of them.
+pub(crate) fn first_pr_artifact_names() -> &'static [&'static str] {
+    &FIRST_PR_ARTIFACTS
+}
 const FIRST_PR_ARTIFACTS: [&str; 18] = [
     REVIEW_KIT_ARTIFACT,
     GATE_MANIFEST_ARTIFACT,
@@ -135,34 +212,18 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
         ensure_review_root(root).map_err(crate::RunFailure::Tool)?;
     }
     match command {
-        Command::Help => {
-            print_help();
-            Ok(())
-        }
-        Command::RepoHelp => {
-            print_repo_help();
-            Ok(())
-        }
-        Command::CandidateHelp => {
-            print_candidate_help();
-            Ok(())
-        }
-        Command::BaselineHelp => {
-            print_baseline_help();
-            Ok(())
-        }
+        Command::Help => print_help().map_err(crate::RunFailure::Tool),
+        Command::RepoHelp => print_repo_help().map_err(crate::RunFailure::Tool),
+        Command::CandidateHelp => print_candidate_help().map_err(crate::RunFailure::Tool),
+        Command::BaselineHelp => print_baseline_help().map_err(crate::RunFailure::Tool),
         Command::SubcommandHelp(target) => {
-            print_subcommand_help(target);
-            Ok(())
+            print_subcommand_help(target).map_err(crate::RunFailure::Tool)
         }
         Command::Version => {
-            println!("unsafe-review {}", env!("CARGO_PKG_VERSION"));
+            write_report(|out| writeln!(out, "unsafe-review {}", env!("CARGO_PKG_VERSION")))?;
             Ok(())
         }
-        Command::Support => {
-            print_support();
-            Ok(())
-        }
+        Command::Support => print_support().map_err(crate::RunFailure::Tool),
         Command::Doctor { root } => doctor(&root).map_err(crate::RunFailure::Tool),
         Command::Init(options) => init::run(options).map_err(crate::RunFailure::Tool),
         Command::Check(options) => run_check(
@@ -172,6 +233,12 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
             DiscoveryOptions::default(),
         ),
         Command::Repo(options) => repo(options),
+        Command::Scope(options) => scope::run(&options).map_err(crate::RunFailure::Tool),
+        Command::Work(options) => work::run(&options),
+        Command::Agent(command) => agent::run(&command),
+        Command::Environment(options) => {
+            environment::run(&options).map_err(crate::RunFailure::Tool)
+        }
         Command::Pilot(options) => run_check(
             options,
             Scope::Diff,
@@ -179,11 +246,16 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
             DiscoveryOptions::default(),
         ),
         Command::FirstPr(options) => first_pr(options).map_err(crate::RunFailure::Tool),
-        Command::PrSetup(options) => {
-            pr_setup(options);
-            Ok(())
-        }
+        Command::PrSetup(options) => pr_setup(options).map_err(crate::RunFailure::Tool),
         Command::Badges { root, out } => badges(&root, &out).map_err(crate::RunFailure::Tool),
+        Command::LocalCard {
+            root,
+            id,
+            scope,
+            expected,
+            format,
+        } => work::local_card(&root, &id, &scope, expected.as_deref(), format)
+            .map_err(crate::RunFailure::Tool),
         Command::Explain { root, id, format } => {
             explain(&root, &id, format).map_err(crate::RunFailure::Tool)
         }
@@ -219,37 +291,147 @@ pub(crate) fn execute(command: Command) -> Result<(), crate::RunFailure> {
     }
 }
 
-fn print_support() {
-    println!("unsafe-review support");
-    println!();
-    println!("Current posture:");
-    println!("- ReviewCards: experimental; selected slices are fixture-backed or dogfood-backed.");
-    println!(
-        "- first-pr bundle: advisory; projects cards, summaries, SARIF, comment plans, witness plans, saved LSP JSON, and repair queues from ReviewCards, with manual candidates indexed separately."
-    );
-    println!(
-        "- receipts: saved-output template/import/audit only; receipts attach external evidence to exact ReviewCard or manual candidate identities."
-    );
-    println!("- outcome comparison: saved snapshot comparison only.");
-    println!("- policy report: advisory no-new-debt simulation only.");
-    println!("- comment posting: not default.");
-    println!("- source edits: not supported.");
-    println!("- witness execution: not default.");
-    println!("- blocking policy: not default.");
-    println!(
-        "- live LSP: re-analyzes the workspace on open/save/change; saved lsp.json remains the batch projection from first-pr."
-    );
-    println!();
-    println!("Trust boundary:");
-    println!("- static unsafe contract review only.");
-    println!("- not memory-safety proof.");
-    println!("- not UB-free status.");
-    println!("- not Miri-clean status.");
-    println!("- not a site-execution claim unless a matching witness receipt says so.");
-    println!();
-    println!("Docs:");
-    println!("- docs/status/SUPPORT_SUMMARY.md");
-    println!("- docs/status/SUPPORT_TIERS.md");
+fn print_support() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review support
+
+Current posture:
+- ReviewCards: experimental; selected slices are fixture-backed or dogfood-backed.
+- first-pr bundle: advisory; projects cards, summaries, SARIF, comment plans, witness plans, saved LSP JSON, and repair queues from ReviewCards, with manual candidates indexed separately.
+- receipts: saved-output template/import/audit only; receipts attach external evidence to exact ReviewCard or manual candidate identities.
+- outcome comparison: saved snapshot comparison only.
+- policy report: advisory no-new-debt simulation only.
+- comment posting: not default.
+- source edits: not supported.
+- witness execution: not default.
+- blocking policy: not default.
+- live LSP: re-analyzes the workspace on open/save/change; saved lsp.json remains the batch projection from first-pr.
+
+Trust boundary:
+- static unsafe contract review only.
+- not memory-safety proof.
+- not UB-free status.
+- not Miri-clean status.
+- not a site-execution claim unless a matching witness receipt says so.
+
+Docs:
+- docs/status/SUPPORT_SUMMARY.md
+- docs/status/SUPPORT_TIERS.md")
+    })
+}
+
+/// One evaluated configuration section for an explicit envelope selection.
+struct ConfigurationBundle {
+    digest: String,
+    note: Option<String>,
+    items: Vec<CardConfiguration>,
+}
+
+/// Evaluate card configurations when the caller selected an explicit
+/// envelope (`--features` family or `--target`); `None` on default runs so
+/// their output stays byte-stable. Environment discovery failure never fails
+/// the run: feature and target atoms evaluate to unknown with a note.
+fn configuration_bundle(
+    root: &Path,
+    features: &EnvFeatureSelect,
+    target: Option<&str>,
+    output: &AnalyzeOutput,
+) -> Option<ConfigurationBundle> {
+    if *features == EnvFeatureSelect::Default && target.is_none() {
+        return None;
+    }
+    let selection = environment::feature_selection(features);
+    let discover = EnvDiscoverOptions {
+        probe_toolchain: true,
+        expand_members: true,
+        features: selection.clone(),
+    };
+    let (digest, note, inputs) = match discover_environment(
+        root,
+        EnvironmentSource::ExplicitCli,
+        &discover,
+    ) {
+        Ok(env) => {
+            let digest = env.digest.clone();
+            let inputs = CfgInputs::from_environment(&env, target);
+            (digest, None, inputs)
+        }
+        Err(err) => (
+            "unknown".to_string(),
+            Some(format!(
+                "environment discovery failed ({err}); feature and target atoms stay unevaluated"
+            )),
+            CfgInputs::for_selection(&selection),
+        ),
+    };
+    let items = evaluate_configurations(root, &output.cards, &inputs, &digest);
+    Some(ConfigurationBundle {
+        digest,
+        note,
+        items,
+    })
+}
+
+/// Render human/json `check` output with any combination of additive
+/// sections (configuration, aperture, impact, stages) in a fixed order.
+/// Default runs select nothing and render exactly the historical output.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one additive section per parameter keeps default runs byte-stable without a params-struct churn across the single call site"
+)]
+fn render_check_sections(
+    output: &AnalyzeOutput,
+    format: &Format,
+    short: bool,
+    provenance: Option<&Provenance>,
+    bundle: Option<&ConfigurationBundle>,
+    aperture: Option<&AnalysisAperture>,
+    impact: Option<&ImpactInventory>,
+    stages: Option<&StageInventory>,
+) -> Result<String, String> {
+    let selected = bundle.is_some() || aperture.is_some() || impact.is_some() || stages.is_some();
+    if !selected {
+        return render_with_format_and_provenance(output, format, short, provenance);
+    }
+    match format {
+        Format::Human => {
+            let mut rendered = if short {
+                render_human_short(output)
+            } else {
+                render_human(output)
+            };
+            if let Some(bundle) = bundle {
+                rendered.push_str(&render_configuration_human(
+                    &bundle.items,
+                    &bundle.digest,
+                    bundle.note.as_deref(),
+                ));
+            }
+            if let Some(aperture) = aperture {
+                rendered.push_str(&render_aperture_human(aperture));
+            }
+            if let Some(impact) = impact {
+                rendered.push_str(&render_impact_human(impact));
+            }
+            if let Some(stages) = stages {
+                rendered.push_str(&render_stages_human(stages));
+            }
+            Ok(rendered)
+        }
+        Format::Json => Ok(render_json_with_sections(
+            output,
+            provenance,
+            bundle.map(|bundle| ConfigurationArgs {
+                environment_digest: &bundle.digest,
+                note: bundle.note.as_deref(),
+                items: &bundle.items,
+            }),
+            aperture.cloned(),
+            impact.cloned(),
+            stages.cloned(),
+        )),
+        _ => render_with_format_and_provenance(output, format, short, provenance),
+    }
 }
 
 fn run_check(
@@ -258,8 +440,20 @@ fn run_check(
     mode: AnalysisMode,
     discovery: DiscoveryOptions,
 ) -> Result<(), crate::RunFailure> {
-    let provenance = build_provenance(&options);
     let diff = diff_source(&options).map_err(crate::RunFailure::Tool)?;
+    let mut clock = crate::latency::PhaseClock::start();
+    let scope_name = scope.as_str();
+    let provenance = build_provenance(&options);
+    // Captured before `options.root` moves into the analysis input: the
+    // configuration projection re-reads card files from the same root.
+    let config_root = options.root.clone();
+    let config_features = options.env_features.clone();
+    let config_target = options.target.clone();
+    // Captured before `diff` moves into the analysis input, and only when
+    // `--impact` is selected: parsing the diff twice on every run would
+    // waste a full parse plus a second diff-file read for nothing.
+    let impact_changed = options.impact.then(|| changed_lines_in_diff(&diff));
+    clock.tick(crate::latency::PHASE_INPUT);
     let policy = options.policy.clone();
     let output = analyze_with_discovery(
         AnalyzeInput {
@@ -274,21 +468,95 @@ fn run_check(
         discovery,
     )
     .map_err(crate::RunFailure::Tool)?;
-    let rendered = render_with_format_and_provenance(
+    clock.tick(crate::latency::PHASE_ANALYZE);
+    if let Some(warning) = check_unresolved_diff_scope(&output).map_err(crate::RunFailure::Tool)? {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
+    let bundle = configuration_bundle(
+        &config_root,
+        &config_features,
+        config_target.as_deref(),
+        &output,
+    );
+    let aperture = options.aperture.then(|| {
+        let config = bundle.as_ref().map(|bundle| ApertureConfigurationInput {
+            environment_digest: &bundle.digest,
+            note: bundle.note.as_deref(),
+            counts: summarize_configurations(&bundle.items),
+        });
+        assemble_aperture(&output, config)
+    });
+    let impact = impact_changed.as_ref().map(|changed| {
+        let subjects: Vec<ImpactSubject> = output.cards.iter().map(ImpactSubject::from).collect();
+        relate_same_owner(&config_root, changed, &subjects)
+    });
+    // Assembled after impact and the configuration bundle so the inventory
+    // can reference both, including a failed environment discovery;
+    // selecting `--stages` changes nothing else about the run, and default
+    // runs skip this entirely.
+    let stages = options.stages.then(|| {
+        assemble_stage_inventory(
+            &output,
+            impact.as_ref(),
+            bundle.as_ref().map(|bundle| StageConfigurationInput {
+                environment_digest: bundle.digest.as_str(),
+                note: bundle.note.as_deref(),
+            }),
+        )
+    });
+    let rendered = render_check_sections(
         &output,
         &options.format,
         options.short,
         Some(&provenance),
-    );
+        bundle.as_ref(),
+        aperture.as_ref(),
+        impact.as_ref(),
+        stages.as_ref(),
+    )?;
+    clock.tick(crate::latency::PHASE_PROJECTIONS);
+    let output_bytes = rendered.len() as u64;
     if let Some(path) = options.out {
         ensure_parent_dir(&path).map_err(crate::RunFailure::Tool)?;
-        fs::write(&path, rendered).map_err(|err| {
+        fs::write(&path, &rendered).map_err(|err| {
             crate::RunFailure::Tool(format!("write {} failed: {err}", path.display()))
         })?;
     } else {
-        println!("{rendered}");
+        write_report(|out| writeln!(out, "{rendered}"))?;
     }
-    enforce_policy(&output)?;
+    clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
+    let policy_result = enforce_policy(&output);
+    clock.tick(crate::latency::PHASE_POLICY_EVAL);
+    let options_digest = crate::latency::digest_check_options(
+        options.policy.as_str(),
+        options.max_cards,
+        &format!("{:?}", options.format),
+        options.short,
+    );
+    let outcome = crate::latency::LatencyOutcome {
+        policy: if policy_result.is_ok() {
+            crate::latency::PolicyOutcome::Pass
+        } else {
+            crate::latency::PolicyOutcome::Fail
+        },
+        scan_capped: output.summary.scan_capped,
+        card_cap: output.summary.card_cap,
+        unresolved_diff_files: output.unresolved_diff_files.len(),
+        rejected_diff_files: output.rejected_diff_files.len(),
+    };
+    crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
+        path: options.latency_out.as_deref(),
+        command: "check",
+        scope: scope_name,
+        provenance: &provenance,
+        options_digest: &options_digest,
+        outcome: &outcome,
+        clock: &clock,
+        cards: output.cards.len(),
+        output_bytes_total: output_bytes,
+    })
+    .map_err(crate::RunFailure::Tool)?;
+    policy_result?;
     Ok(())
 }
 
@@ -300,9 +568,19 @@ fn repo(options: RepoOptions) -> Result<(), crate::RunFailure> {
 }
 
 fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
+    let mut clock = crate::latency::PhaseClock::start();
+    let options_digest = crate::latency::digest_repo_options(
+        options.check.policy.as_str(),
+        options.check.max_cards,
+        &format!("{:?}", options.check.format),
+        options.check.short,
+        &options.discovery,
+        options.timeout_seconds,
+    );
     let check = options.check;
     let provenance = build_provenance(&check);
     let diff = diff_source(&check).map_err(crate::RunFailure::Tool)?;
+    clock.tick(crate::latency::PHASE_INPUT);
     let policy = check.policy.clone();
     let report_path = check.out.clone();
     let partial_path = report_path.as_deref().map(repo_partial_path);
@@ -323,19 +601,25 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
     }
     maybe_pause_for_repo_interrupt_test();
     maybe_exit_for_repo_stub_test();
-    let output = match analyze_with_discovery_and_repo_events(
-        AnalyzeInput {
-            root: check.root,
-            scope: Scope::Repo,
-            diff,
-            mode: AnalysisMode::Repo,
-            policy,
-            include_unchanged_tests: true,
-            max_cards: check.max_cards,
-        },
-        options.discovery,
-        |event| reporter.record_event(event),
-    ) {
+    let input = AnalyzeInput {
+        root: check.root,
+        scope: Scope::Repo,
+        diff,
+        mode: AnalysisMode::Repo,
+        policy,
+        include_unchanged_tests: true,
+        max_cards: check.max_cards,
+    };
+    let result = if partial_path.is_some() {
+        analyze_with_discovery_and_repo_events(input, options.discovery, |event| {
+            reporter.record_event(&event.status, event.partial_output.as_ref())
+        })
+    } else {
+        analyze_with_discovery_and_progress(input, options.discovery, |status| {
+            reporter.record_event(status, None)
+        })
+    };
+    let output = match result {
         Ok(output) => output,
         Err(err) => {
             return Err(crate::RunFailure::Tool(repo_incomplete_error(
@@ -346,12 +630,23 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         }
     };
     if reporter.files_discovered() == 0 {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "unsafe-review repo: no Rust files selected after include/exclude/ignores; check --root, --include, --exclude, --[no-]large-repo-ignores, and --[no-]respect-gitignore"
         );
     }
-    let rendered =
+    clock.tick(crate::latency::PHASE_ANALYZE);
+    let report =
         render_with_format_and_provenance(&output, &check.format, check.short, Some(&provenance));
+    let rendered = report.map_err(|err| {
+        crate::RunFailure::Tool(repo_incomplete_error(
+            &mut reporter,
+            &err,
+            partial_path.as_deref(),
+        ))
+    })?;
+    clock.tick(crate::latency::PHASE_PROJECTIONS);
+    let rendered_bytes = rendered.len() as u64;
     if let Some(path) = report_path {
         let partial = repo_partial_path(&path);
         let output_bytes = match write_repo_report(&path, &partial, rendered) {
@@ -368,7 +663,8 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
         // report has been written.  Errors here are non-fatal — the report is
         // already safely written; we surface the warning but do not fail the run.
         if let Err(err) = reporter.record_final_output_bytes(output_bytes) {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "unsafe-review repo: warning: failed to update output_bytes in status sidecar: {err}"
             );
         }
@@ -392,15 +688,42 @@ fn run_repo_check(options: RepoOptions) -> Result<(), crate::RunFailure> {
             &gate_manifest_path,
             render_gate_manifest_repo(&output, &report_filename),
         ) {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "unsafe-review repo: warning: failed to write {}: {err}",
                 gate_manifest_path.display()
             );
         }
     } else {
-        println!("{rendered}");
+        write_report(|out| writeln!(out, "{rendered}"))?;
     }
-    enforce_policy(&output)?;
+    clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
+    let policy_result = enforce_policy(&output);
+    clock.tick(crate::latency::PHASE_POLICY_EVAL);
+    let outcome = crate::latency::LatencyOutcome {
+        policy: if policy_result.is_ok() {
+            crate::latency::PolicyOutcome::Pass
+        } else {
+            crate::latency::PolicyOutcome::Fail
+        },
+        scan_capped: output.summary.scan_capped,
+        card_cap: output.summary.card_cap,
+        unresolved_diff_files: output.unresolved_diff_files.len(),
+        rejected_diff_files: output.rejected_diff_files.len(),
+    };
+    crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
+        path: check.latency_out.as_deref(),
+        command: "repo",
+        scope: "repo",
+        provenance: &provenance,
+        options_digest: &options_digest,
+        outcome: &outcome,
+        clock: &clock,
+        cards: output.cards.len(),
+        output_bytes_total: rendered_bytes,
+    })
+    .map_err(crate::RunFailure::Tool)?;
+    policy_result?;
     Ok(())
 }
 
@@ -414,7 +737,7 @@ fn repo_list_files(options: RepoOptions) -> Result<(), String> {
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -632,14 +955,18 @@ impl RepoStatusReporter {
         })
     }
 
-    fn record_event(&mut self, event: &RepoScanEvent) -> Result<(), String> {
-        let mut status = event.status.clone();
+    fn record_event(
+        &mut self,
+        status: &RepoScanStatus,
+        partial_output: Option<&AnalyzeOutput>,
+    ) -> Result<(), String> {
+        let mut status = status.clone();
         self.refresh_elapsed(&mut status);
         *self
             .last_status
             .lock()
             .map_err(|err| format!("repo status lock poisoned: {err}"))? = Some(status.clone());
-        if let Some(output) = &event.partial_output {
+        if let Some(output) = partial_output {
             *self
                 .partial_output
                 .lock()
@@ -657,8 +984,9 @@ impl RepoStatusReporter {
             fs::write(path, render_repo_scan_status(&status, &self.scan_scope)?)
                 .map_err(|err| format!("write {} failed: {err}", path.display()))?;
         }
+        // Progress is best-effort, even when stderr and stdout share a pipe.
         if self.progress && self.should_print(&status) {
-            eprintln!("{}", format_repo_progress(&status));
+            let _ = writeln!(io::stderr(), "{}", format_repo_progress(&status));
         }
         if self.timed_out(&status) {
             self.hit_timeout = true;
@@ -738,7 +1066,7 @@ impl RepoStatusReporter {
             return Ok(None);
         };
         ensure_parent_dir(path)?;
-        fs::write(path, render_with_format(&output, &self.format, self.short))
+        fs::write(path, render_with_format(&output, &self.format, self.short)?)
             .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
         Ok(Some(path.clone()))
     }
@@ -872,7 +1200,7 @@ impl RepoSignalState {
         ensure_parent_dir(path)?;
         // Signal-interrupt partials keep the full rendering: an interrupted
         // scan needs complete detail for diagnosis, not the short summary.
-        fs::write(path, render_with_format(&output, &self.format, false))
+        fs::write(path, render_with_format(&output, &self.format, false)?)
             .map_err(|err| format!("write partial repo report {} failed: {err}", path.display()))?;
         Ok(Some(path.clone()))
     }
@@ -940,23 +1268,31 @@ fn install_repo_signal_guard_impl(
             let signal_name = repo_signal_name(signal);
             match state.record_interrupted(signal_name) {
                 Ok(Some(artifacts)) => {
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr(),
                         "unsafe-review repo: interrupted by {signal_name}; incomplete repo status written to {}",
                         artifacts.status_path.display()
                     );
                     if let Some(partial_path) = artifacts.partial_path {
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr(),
                             "unsafe-review repo: partial repo report kept at {}",
                             partial_path.display()
                         );
                     }
                 }
-                Ok(None) => eprintln!(
-                    "unsafe-review repo: interrupted by {signal_name}; rerun with --out to keep <out>.status.json"
-                ),
-                Err(err) => eprintln!(
-                    "unsafe-review repo: interrupted by {signal_name}; failed to write incomplete repo status: {err}"
-                ),
+                Ok(None) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unsafe-review repo: interrupted by {signal_name}; rerun with --out to keep <out>.status.json"
+                    );
+                }
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "unsafe-review repo: interrupted by {signal_name}; failed to write incomplete repo status: {err}"
+                    );
+                }
             }
             std::process::exit(128 + signal);
         }
@@ -1009,6 +1345,9 @@ fn render_repo_scan_status(
                 serde_json::json!({
                     "file": repo_path_display(&entry.file),
                     "scan_ms": entry.scan_ms,
+                    "bytes": entry.bytes,
+                    "lines": entry.lines,
+                    "sites": entry.sites,
                 })
             })
             .collect::<Vec<_>>()
@@ -1279,6 +1618,23 @@ fn repo_partial_path(out: &Path) -> PathBuf {
     out_with_suffix(out, ".partial")
 }
 
+/// Every filesystem output a `repo --out <report>` run owns, so argument
+/// parsing can reject a `--latency-out` destination that would overwrite
+/// one of them: the report itself, its status sidecar and partial file,
+/// and the gate manifest written beside the report.
+pub(crate) fn repo_protected_outputs(report: &Path) -> Vec<(&'static str, PathBuf)> {
+    let gate_manifest = report
+        .parent()
+        .map(|dir| dir.join(GATE_MANIFEST_ARTIFACT))
+        .unwrap_or_else(|| PathBuf::from(GATE_MANIFEST_ARTIFACT));
+    vec![
+        ("--out", report.to_path_buf()),
+        ("status sidecar", repo_status_path(report)),
+        ("partial report", repo_partial_path(report)),
+        ("gate manifest", gate_manifest),
+    ]
+}
+
 fn out_with_suffix(out: &Path, suffix: &str) -> PathBuf {
     if let Some(file_name) = out.file_name() {
         let mut suffixed_file_name = file_name.to_os_string();
@@ -1354,6 +1710,16 @@ fn repo_incomplete_error(
 }
 
 #[cfg(debug_assertions)]
+fn touch_repo_interrupt_ready_file() {
+    // Lets kill-based e2e tests wait for the pause instead of guessing with a
+    // fixed sleep: the test polls for this file, then delivers the signal
+    // while the child is deterministically parked.
+    if let Ok(path) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_READY_FILE") {
+        let _ = std::fs::write(path, "paused\n");
+    }
+}
+
+#[cfg(debug_assertions)]
 fn maybe_pause_for_repo_interrupt_test() {
     let Ok(raw) = std::env::var("UNSAFE_REVIEW_INTERNAL_REPO_SIGNAL_TEST_PAUSE_MS") else {
         return;
@@ -1361,6 +1727,7 @@ fn maybe_pause_for_repo_interrupt_test() {
     let Ok(ms) = raw.parse::<u64>() else {
         return;
     };
+    touch_repo_interrupt_ready_file();
     std::thread::sleep(Duration::from_millis(ms));
 }
 
@@ -1377,7 +1744,7 @@ fn maybe_pause_for_repo_interrupt_after_scan(status: &RepoScanStatus) {
     let Ok(threshold) = raw_threshold.parse::<usize>() else {
         return;
     };
-    if status.phase != RepoScanPhase::Scanning
+    if status.phase != unsafe_review_core::RepoScanPhase::Scanning
         || status.completed
         || status.files_scanned < threshold
     {
@@ -1388,6 +1755,7 @@ fn maybe_pause_for_repo_interrupt_after_scan(status: &RepoScanStatus) {
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(5_000);
+    touch_repo_interrupt_ready_file();
     std::thread::sleep(Duration::from_millis(ms));
 }
 
@@ -1506,12 +1874,15 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
             terminal_command,
         )?;
     }
+    let mut clock = crate::latency::PhaseClock::start();
+    let latency_out = check.latency_out.clone();
     let provenance = build_provenance(&check);
     let diff = diff_source(&check)?;
     let root = check.root.clone();
+    clock.tick(crate::latency::PHASE_INPUT);
     // Start wall-clock timer before analysis — used to populate scan_cost in
     // usefulness-telemetry.json (SPEC-0038 §scan_cost).  Core must not measure
-    // wall time; this is the only place where an Instant is allowed for this purpose.
+    // wall time for cost claims; wall clocks live in this emit layer only.
     let scan_started = Instant::now();
     let output = analyze(AnalyzeInput {
         root: root.clone(),
@@ -1522,6 +1893,10 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         include_unchanged_tests: true,
         max_cards: check.max_cards,
     })?;
+    clock.tick(crate::latency::PHASE_ANALYZE);
+    if let Some(warning) = check_unresolved_diff_scope(&output)? {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
     let receipt_audit = audit_witness_receipts(AnalyzeInput {
         root: root.clone(),
         scope: Scope::Diff,
@@ -1531,16 +1906,38 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         include_unchanged_tests: true,
         max_cards: check.max_cards,
     })?;
+    // The receipt_audit span covers the audit's own receipt-less
+    // re-analysis plus receipt auditing: auditing witness receipts
+    // requires analyzing the same input without them. Comparing this
+    // span's cost with the analyze span is expected, not double counting.
+    clock.tick(crate::latency::PHASE_RECEIPT_AUDIT);
     let policy_report = evaluate_policy_report_from_output(&output)?;
+    // The policy_eval span covers policy report evaluation plus loading
+    // the manual candidates, which are policy-domain bundle inputs read
+    // from `.unsafe-review/candidates/`.
     let manual_candidates = load_manual_candidates(&root)?;
+    clock.tick(crate::latency::PHASE_POLICY_EVAL);
+    // Additive base/head movement section (#2271 PR2): materialize the base
+    // commit, analyze it at repo scope with the head's analyzer settings, and
+    // join with the already-computed head output. Fail-soft by construction:
+    // materialization or base-analysis failure yields an unknown section while
+    // the head output, exit path, and policy gate stay exactly as today.
+    let movement_section = movement_section::compute_movement_section(
+        &root,
+        check.base.as_deref(),
+        check.max_cards,
+        &output,
+    );
+    let movement_line = movement_section::format_movement_overview_line(&movement_section);
 
     fs::create_dir_all(&options.out_dir)
         .map_err(|err| artifact_write_failure("create", &options.out_dir, err))?;
-    // Accumulate bytes written across all artifact writes.  The total is
-    // the disk footprint of this run's output bundle — diagnostic only,
-    // not a coverage claim, proof, UB-free, Miri-clean, site-execution, or
-    // performance guarantee.
-    let mut output_bytes: u64 = 0;
+    // The phase vocabulary is a strict render/write partition shared by all
+    // three review commands: `projections` renders every artifact in memory
+    // and writes nothing; `artifact_writes` writes every rendered artifact
+    // and renders nothing (except the cost-dependent telemetry file, whose
+    // byte total is only known after the other writes).
+    let mut rendered_artifacts: Vec<(&str, String)> = Vec::new();
     let mut comment_plan_artifact = None;
     for (name, renderer) in FIRST_PR_RENDERED_ARTIFACTS {
         // cards.json uses the provenance-aware renderer to emit schema 0.2.
@@ -1552,48 +1949,52 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         let rendered = first_pr::render_first_pr_front_door_artifact(
             name,
             raw_rendered,
+            &output,
             &root,
             &manual_candidates,
         );
+        if name == "github-summary.md" {
+            check_github_summary_size(&rendered)?;
+        }
         if name == "comment-plan.json" {
             comment_plan_artifact = Some(rendered.clone());
         }
-        output_bytes += write_artifact(&options.out_dir.join(name), rendered)?;
+        rendered_artifacts.push((name, rendered));
     }
-    output_bytes += write_artifact(
-        &options.out_dir.join(RECEIPT_AUDIT_ARTIFACT),
+    rendered_artifacts.push((
+        RECEIPT_AUDIT_ARTIFACT,
         render_receipt_audit_markdown(&receipt_audit),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(RECEIPT_AUDIT_JSON_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        RECEIPT_AUDIT_JSON_ARTIFACT,
         render_receipt_audit_json(&receipt_audit),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(POLICY_REPORT_JSON_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        POLICY_REPORT_JSON_ARTIFACT,
         render_policy_report_json(&policy_report),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(POLICY_REPORT_MARKDOWN_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        POLICY_REPORT_MARKDOWN_ARTIFACT,
         render_policy_report_markdown(&policy_report),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(MANUAL_CANDIDATES_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        MANUAL_CANDIDATES_ARTIFACT,
         first_pr::render_manual_candidates_artifact(&root, &manual_candidates),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(MANUAL_REPAIR_QUEUE_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        MANUAL_REPAIR_QUEUE_ARTIFACT,
         first_pr::render_manual_repair_queue_artifact(&root, &manual_candidates),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(TOKMD_PACKETS_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        TOKMD_PACKETS_ARTIFACT,
         first_pr::render_tokmd_packets_artifact(
             &root,
             &manual_candidates,
             comment_plan_artifact.as_deref(),
         ),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(REVIEW_KIT_ARTIFACT),
+    ));
+    rendered_artifacts.push((
+        REVIEW_KIT_ARTIFACT,
         first_pr::render_review_kit_manifest(
             &output,
             &root,
@@ -1601,11 +2002,25 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
             &manual_candidates,
             &FIRST_PR_ARTIFACTS,
         ),
-    )?;
-    output_bytes += write_artifact(
-        &options.out_dir.join(GATE_MANIFEST_ARTIFACT),
-        render_gate_manifest(&output),
-    )?;
+    ));
+    rendered_artifacts.push((GATE_MANIFEST_ARTIFACT, render_gate_manifest(&output)));
+    // The movement bundle file rides the same artifact write path (so the
+    // reported output-byte total stays exact) but is deliberately NOT part of
+    // FIRST_PR_ARTIFACTS: the review-kit manifest, the "Artifacts: N files"
+    // line, and every existing projection stay byte-identical.
+    rendered_artifacts.push((
+        MOVEMENT_JSON_ARTIFACT,
+        movement_section::render_movement_json(&movement_section),
+    ));
+    clock.tick(crate::latency::PHASE_PROJECTIONS);
+    // Accumulate bytes written across all artifact writes.  The total is
+    // the disk footprint of this run's output bundle — diagnostic only,
+    // not a coverage claim, proof, UB-free, Miri-clean, site-execution, or
+    // performance guarantee.
+    let mut output_bytes: u64 = 0;
+    for (name, rendered) in &rendered_artifacts {
+        output_bytes += write_artifact(&options.out_dir.join(name), rendered.clone())?;
+    }
     // Build scan_cost for the telemetry injection.  elapsed_ms is measured here
     // (after all other artifacts are written); output_bytes at this point is the
     // subtotal excluding the telemetry file itself (it cannot include its own
@@ -1620,6 +2035,27 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         &options.out_dir.join(USEFULNESS_TELEMETRY_ARTIFACT),
         render_usefulness_telemetry_with_cost(&output, Some(&scan_cost)),
     )?;
+    clock.tick(crate::latency::PHASE_ARTIFACT_WRITES);
+    let options_digest =
+        crate::latency::digest_check_options("advisory", check.max_cards, "bundle", false);
+    let outcome = crate::latency::LatencyOutcome {
+        policy: crate::latency::PolicyOutcome::NotEvaluated,
+        scan_capped: output.summary.scan_capped,
+        card_cap: output.summary.card_cap,
+        unresolved_diff_files: output.unresolved_diff_files.len(),
+        rejected_diff_files: output.rejected_diff_files.len(),
+    };
+    crate::latency::write_receipt_if_requested(crate::latency::ReceiptParams {
+        path: latency_out.as_deref(),
+        command: "first-pr",
+        scope: "diff",
+        provenance: &provenance,
+        options_digest: &options_digest,
+        outcome: &outcome,
+        clock: &clock,
+        cards: output.cards.len(),
+        output_bytes_total: output_bytes,
+    })?;
 
     first_pr::print_first_pr_report(first_pr::FirstPrReport {
         terminal_command,
@@ -1633,9 +2069,8 @@ fn first_pr(options: FirstPrOptions) -> Result<(), String> {
         no_changed_gaps_limitation: NO_CHANGED_GAPS_LIMITATION,
         artifacts: &FIRST_PR_ARTIFACTS,
         output_bytes,
-    });
-
-    Ok(())
+        movement_line: movement_line.as_str(),
+    })
 }
 
 /// Explain a `no-new-debt` failure that has no baseline ledger to compare against,
@@ -1984,11 +2419,22 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn check_github_summary_size(rendered: &str) -> Result<(), String> {
+    let words = rendered.split_whitespace().count();
+    let limit = unsafe_review_core::GITHUB_SUMMARY_WORD_LIMIT;
+    if words > limit {
+        return Err(format!(
+            "github-summary.md still needs {words} words after compaction (limit {limit}). Use --format pr-summary for a full standalone report or shorten long input fields before retrying first-pr."
+        ));
+    }
+    Ok(())
+}
+
 fn render_with_format(
     output: &unsafe_review_core::AnalyzeOutput,
     format: &Format,
     short: bool,
-) -> String {
+) -> Result<String, String> {
     render_with_format_and_provenance(output, format, short, None)
 }
 
@@ -1997,8 +2443,8 @@ fn render_with_format_and_provenance(
     format: &Format,
     short: bool,
     provenance: Option<&Provenance>,
-) -> String {
-    match format {
+) -> Result<String, String> {
+    Ok(match format {
         Format::Human if short => render_human_short(output),
         Format::Human => render_human(output),
         Format::Json => {
@@ -2010,11 +2456,26 @@ fn render_with_format_and_provenance(
         }
         Format::Markdown => render_markdown(output),
         Format::PrSummary => render_pr_summary(output),
-        Format::GithubSummary => render_github_summary(output),
+        Format::GithubSummary => {
+            let summary = render_github_summary(output);
+            check_github_summary_size(&summary)?;
+            summary
+        }
         Format::Sarif => render_sarif(output),
         Format::CommentPlan => render_comment_plan(output),
         Format::Lsp => render_lsp(output),
         Format::WitnessPlan => render_witness_plan(output),
+    })
+}
+
+// A downstream reader (e.g. head) can finish before the report does.
+// Stop writing in that case, but let the caller finish policy evaluation.
+fn write_report(write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match write(&mut stdout).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("write report to stdout failed: {err}")),
     }
 }
 
@@ -2029,42 +2490,55 @@ fn doctor(root: &Path) -> Result<(), String> {
     let artifact_dir = root.join("target").join("unsafe-review");
     let artifact_dir_writable = artifact_dir_writable(root);
 
-    println!("unsafe-review doctor");
-    println!("workspace root: {}", root.display());
-    println!("git command: {}", yes_no(git_available));
-    println!("git repository: {}", yes_no(git_repo));
-    println!("base ref origin/main: {}", yes_no(base_ref_available));
-    println!("cargo metadata: {}", yes_no(cargo_metadata_available));
-    println!(
-        "artifact dir {}: {}",
-        artifact_dir.display(),
-        writable_status(artifact_dir_writable)
-    );
-    println!();
-    println!("Witness tool signals");
-    println!("miri: {}", yes_no(cargo_subcommand_available("miri")));
-    println!(
-        "cargo-careful: {}",
-        yes_no(cargo_subcommand_available("careful") || tool_available("cargo-careful"))
-    );
-    println!("sanitizers: configure externally with the appropriate Rust toolchain and RUSTFLAGS");
-    println!(
-        "loom: {}",
-        cargo_manifest_hint(root, "loom")
-            .unwrap_or("no Cargo.toml dependency hint detected".to_string())
-    );
-    println!(
-        "shuttle: {}",
-        cargo_manifest_hint(root, "shuttle")
-            .unwrap_or("no Cargo.toml dependency hint detected".to_string())
-    );
-    println!("kani: {}", yes_no(tool_available("kani")));
-    println!("crux: {}", yes_no(tool_available("crux")));
-    println!();
-    println!("policy: advisory by default");
-    println!("witness execution: not run by doctor or by default");
-    println!("trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
-    Ok(())
+    write_report(|out| {
+        writeln!(out, "unsafe-review doctor")?;
+        writeln!(out, "workspace root: {}", root.display())?;
+        writeln!(out, "git command: {}", yes_no(git_available))?;
+        writeln!(out, "git repository: {}", yes_no(git_repo))?;
+        writeln!(out, "base ref origin/main: {}", yes_no(base_ref_available))?;
+        writeln!(out, "cargo metadata: {}", yes_no(cargo_metadata_available))?;
+        writeln!(
+            out,
+            "artifact dir {}: {}",
+            artifact_dir.display(),
+            writable_status(artifact_dir_writable)
+        )?;
+        writeln!(out)?;
+        writeln!(out, "Witness tool signals")?;
+        writeln!(out, "miri: {}", yes_no(cargo_subcommand_available("miri")))?;
+        writeln!(
+            out,
+            "cargo-careful: {}",
+            yes_no(cargo_subcommand_available("careful") || tool_available("cargo-careful"))
+        )?;
+        writeln!(
+            out,
+            "sanitizers: configure externally with the appropriate Rust toolchain and RUSTFLAGS"
+        )?;
+        writeln!(
+            out,
+            "loom: {}",
+            cargo_manifest_hint(root, "loom")
+                .unwrap_or("no Cargo.toml dependency hint detected".to_string())
+        )?;
+        writeln!(
+            out,
+            "shuttle: {}",
+            cargo_manifest_hint(root, "shuttle")
+                .unwrap_or("no Cargo.toml dependency hint detected".to_string())
+        )?;
+        writeln!(out, "kani: {}", yes_no(tool_available("kani")))?;
+        writeln!(out, "crux: {}", yes_no(tool_available("crux")))?;
+        writeln!(
+            out,
+            "missing witness tools are informational only: review and witness routing still work without them; install a tool only to run its opt-in witness"
+        )?;
+        writeln!(out)?;
+        writeln!(out, "policy: advisory by default")?;
+        writeln!(out, "witness execution: not run by doctor or by default")?;
+        writeln!(out, "trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")?;
+        Ok(())
+    })
 }
 
 fn tool_available(name: &str) -> bool {
@@ -2170,19 +2644,28 @@ fn badges(root: &Path, out: &Path) -> Result<(), String> {
         .map_err(|err| format!("write badge failed: {err}"))?;
     fs::write(out.join("unsafe-review-plus.json"), plus)
         .map_err(|err| format!("write badge failed: {err}"))?;
-    println!("wrote:");
-    println!("  {}", out.join("unsafe-review.json").display());
-    println!("  {}", out.join("unsafe-review-plus.json").display());
-    println!();
-    println!("next:");
-    println!("  git add {}", out.display());
-    println!("  add Shields endpoint badges for your own OWNER/REPO/BRANCH");
-    println!();
-    println!("trust boundary:");
-    println!(
-        "  badge JSON counts unsafe-review gaps; it is not safety, UB-free, or Miri-clean status."
-    );
-    Ok(())
+    write_report(|writer| {
+        writeln!(writer, "wrote:")?;
+        writeln!(writer, "  {}", out.join("unsafe-review.json").display())?;
+        writeln!(
+            writer,
+            "  {}",
+            out.join("unsafe-review-plus.json").display()
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "next:")?;
+        writeln!(writer, "  git add {}", out.display())?;
+        writeln!(
+            writer,
+            "  add Shields endpoint badges for your own OWNER/REPO/BRANCH"
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "trust boundary:")?;
+        writeln!(
+            writer,
+            "  badge JSON counts unsafe-review gaps; it is not safety, UB-free, or Miri-clean status."
+        )
+    })
 }
 
 fn explain(root: &Path, id: &str, format: Format) -> Result<(), String> {
@@ -2200,9 +2683,9 @@ fn explain(root: &Path, id: &str, format: Format) -> Result<(), String> {
                 Err(_) => card_lookup::manual_candidate_context(root, &id.0)?
                     .ok_or_else(|| card_lookup::card_not_found(root, &id.0))?,
             };
-            println!("{packet}");
+            write_report(|out| writeln!(out, "{packet}"))?;
         }
-        _ => println!("{detail}"),
+        _ => write_report(|out| writeln!(out, "{detail}"))?,
     }
     Ok(())
 }
@@ -2217,7 +2700,7 @@ fn context(root: &Path, query: ContextQuery) -> Result<(), String> {
                 Err(_) => card_lookup::manual_candidate_context(root, &id)?
                     .ok_or_else(|| card_lookup::card_not_found(root, &id))?,
             };
-            println!("{packet}");
+            write_report(|out| writeln!(out, "{packet}"))?;
             Ok(())
         }
         ContextQuery::FileRange {
@@ -2229,7 +2712,7 @@ fn context(root: &Path, query: ContextQuery) -> Result<(), String> {
             let output = card_lookup::analyze_repo_cards(root)?;
             let envelope =
                 collect_context_range(&output, root, &file, line_start, line_end, changed_only);
-            println!("{envelope}");
+            write_report(|out| writeln!(out, "{envelope}"))?;
             Ok(())
         }
     }
@@ -2256,23 +2739,26 @@ fn candidate_new(options: CandidateNewOptions) -> Result<(), String> {
                 out.display()
             )
         })?;
-        println!("wrote manual candidate skeleton: {}", out.display());
-        println!("id: {}", candidate.id);
-        println!("stable-byte class: {}", options.class);
-        println!("source: manual");
-        println!("manual_candidate: true");
-        println!(
-            "next: replace the TODO placeholders, then run `unsafe-review candidate lint {}` before `candidate import`.",
-            out.display()
-        );
-        println!(
-            "boundary: this skeleton is an authoring aid only; it is not analyzer discovery, not witness execution, not proof, and not policy gating."
-        );
-        println!("trust boundary: {}", candidate.trust_boundary);
+        write_report(|writer| {
+            writeln!(writer, "wrote manual candidate skeleton: {}", out.display())?;
+            writeln!(writer, "id: {}", candidate.id)?;
+            writeln!(writer, "stable-byte class: {}", options.class)?;
+            writeln!(writer, "source: manual")?;
+            writeln!(writer, "manual_candidate: true")?;
+            writeln!(
+                writer,
+                "next: replace the TODO placeholders, then run `unsafe-review candidate lint {}` before `candidate import`.",
+                out.display()
+            )?;
+            writeln!(
+                writer,
+                "boundary: this skeleton is an authoring aid only; it is not analyzer discovery, not witness execution, not proof, and not policy gating."
+            )?;
+            writeln!(writer, "trust boundary: {}", candidate.trust_boundary)
+        })
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))
     }
-    Ok(())
 }
 
 fn candidate_lint(options: CandidateLintOptions) -> Result<(), String> {
@@ -2284,14 +2770,17 @@ fn candidate_lint(options: CandidateLintOptions) -> Result<(), String> {
     })?;
     let problems = lint_manual_candidate_text(&text);
     if problems.is_empty() {
-        println!("candidate lint: ok");
-        println!(
-            "checked: manual-candidate/v1 schema, cross-field consistency, and TODO markers; nothing was imported or written."
-        );
-        println!(
-            "boundary: lint is advisory authoring validation only; it is not analyzer discovery, not witness execution, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim, and not policy gating."
-        );
-        return Ok(());
+        return write_report(|writer| {
+            writeln!(writer, "candidate lint: ok")?;
+            writeln!(
+                writer,
+                "checked: manual-candidate/v1 schema, cross-field consistency, and TODO markers; nothing was imported or written."
+            )?;
+            writeln!(
+                writer,
+                "boundary: lint is advisory authoring validation only; it is not analyzer discovery, not witness execution, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim, and not policy gating."
+            )
+        });
     }
     let mut message = format!(
         "candidate lint: {} problem(s) in {}",
@@ -2314,15 +2803,16 @@ fn candidate_import(options: CandidateImportOptions) -> Result<(), String> {
         ensure_parent_dir(&out)?;
         fs::write(&out, rendered)
             .map_err(|err| format!("write manual candidate {} failed: {err}", out.display()))?;
-        println!("wrote manual candidate: {}", out.display());
-        println!("id: {}", candidate.id);
-        println!("source: manual");
-        println!("manual_candidate: true");
-        println!("trust boundary: {}", candidate.trust_boundary);
+        write_report(|writer| {
+            writeln!(writer, "wrote manual candidate: {}", out.display())?;
+            writeln!(writer, "id: {}", candidate.id)?;
+            writeln!(writer, "source: manual")?;
+            writeln!(writer, "manual_candidate: true")?;
+            writeln!(writer, "trust boundary: {}", candidate.trust_boundary)
+        })
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))
     }
-    Ok(())
 }
 
 fn candidate_list(options: CandidateListOptions) -> Result<(), String> {
@@ -2341,7 +2831,7 @@ fn candidate_list(options: CandidateListOptions) -> Result<(), String> {
     if let Some(out) = options.out {
         write_artifact(&out, rendered)?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2692,7 +3182,7 @@ fn candidate_witness_plan(options: CandidateWitnessPlanOptions) -> Result<(), St
             )
         })?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2718,6 +3208,12 @@ fn receipt_template(options: ReceiptTemplateOptions) -> Result<(), String> {
         // Templates never claim a run happened, so no verdict is emitted;
         // authors may add one after an actual run.
         verdict: None,
+        // A template records no execution; terminal status stays unknown,
+        // never an assumed clean exit.
+        exit_code: None,
+        terminated_by_signal: None,
+        // A template records no observation; it stays unbound.
+        subject: None,
     };
     receipt.validate()?;
     let rendered = receipt.to_pretty_json()?;
@@ -2726,7 +3222,7 @@ fn receipt_template(options: ReceiptTemplateOptions) -> Result<(), String> {
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2736,8 +3232,7 @@ fn receipt_validate(root: &Path) -> Result<(), String> {
         return Err(format!("root {} is not a directory", root.display()));
     }
     let count = validate_witness_receipts(root.to_path_buf())?;
-    println!("witness receipts: {count} valid");
-    Ok(())
+    write_report(|out| writeln!(out, "witness receipts: {count} valid"))
 }
 
 fn receipt_audit(options: CheckOptions) -> Result<(), String> {
@@ -2770,7 +3265,7 @@ fn receipt_audit(options: CheckOptions) -> Result<(), String> {
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        println!("{rendered}");
+        write_report(|out| writeln!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2791,7 +3286,7 @@ fn outcome(options: OutcomeOptions) -> Result<(), String> {
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        println!("{rendered}");
+        write_report(|out| writeln!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2826,7 +3321,7 @@ fn policy_report(options: CheckOptions) -> Result<(), String> {
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        println!("{rendered}");
+        write_report(|out| writeln!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2842,6 +3337,8 @@ fn receipt_import_miri(options: SavedOutputReceiptOptions) -> Result<(), String>
         expires_at: options.expires_at,
         command: options.command,
         limitations: options.limitations,
+        terminal_status: None,
+        subject: None,
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
@@ -2849,7 +3346,7 @@ fn receipt_import_miri(options: SavedOutputReceiptOptions) -> Result<(), String>
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2865,6 +3362,8 @@ fn receipt_import_careful(options: SavedOutputReceiptOptions) -> Result<(), Stri
         expires_at: options.expires_at,
         command: options.command,
         limitations: options.limitations,
+        terminal_status: None,
+        subject: None,
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
@@ -2872,7 +3371,7 @@ fn receipt_import_careful(options: SavedOutputReceiptOptions) -> Result<(), Stri
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2891,6 +3390,8 @@ fn receipt_import_sanitizer(options: SavedOutputReceiptOptions) -> Result<(), St
         expires_at: options.expires_at,
         command: options.command,
         limitations: options.limitations,
+        terminal_status: None,
+        subject: None,
         allow_runtime: options.allow_runtime,
     })?;
     let rendered = receipt.to_pretty_json()?;
@@ -2899,7 +3400,7 @@ fn receipt_import_sanitizer(options: SavedOutputReceiptOptions) -> Result<(), St
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2918,6 +3419,8 @@ fn receipt_import_concurrency(options: SavedOutputReceiptOptions) -> Result<(), 
         expires_at: options.expires_at,
         command: options.command,
         limitations: options.limitations,
+        terminal_status: None,
+        subject: None,
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
@@ -2925,7 +3428,7 @@ fn receipt_import_concurrency(options: SavedOutputReceiptOptions) -> Result<(), 
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2944,6 +3447,8 @@ fn receipt_import_proof(options: SavedOutputReceiptOptions) -> Result<(), String
         expires_at: options.expires_at,
         command: options.command,
         limitations: options.limitations,
+        terminal_status: None,
+        subject: None,
     })?;
     let rendered = receipt.to_pretty_json()?;
     if let Some(path) = options.out {
@@ -2951,7 +3456,7 @@ fn receipt_import_proof(options: SavedOutputReceiptOptions) -> Result<(), String
         fs::write(&path, rendered)
             .map_err(|err| format!("write {} failed: {err}", path.display()))?;
     } else {
-        print!("{rendered}");
+        write_report(|out| write!(out, "{rendered}"))?;
     }
     Ok(())
 }
@@ -2962,10 +3467,7 @@ fn run_baseline(command: BaselineCommand) -> Result<(), String> {
         BaselineCommand::Add(options) => run_baseline_add(options),
         BaselineCommand::Status(options) => run_baseline_status(options),
         BaselineCommand::Refresh(options) => run_baseline_refresh(options),
-        BaselineCommand::Help => {
-            print_baseline_help();
-            Ok(())
-        }
+        BaselineCommand::Help => print_baseline_help(),
     }
 }
 
@@ -2976,11 +3478,10 @@ const BASELINE_REFRESH_PLAN_ARTIFACT: &str = "baseline-refresh-plan.json";
 /// identical bucket counts and entry identities.
 fn run_baseline_status(options: BaselineStatusOptions) -> Result<(), String> {
     let report = baseline_status(&options.root)?;
-    match options.format {
-        Format::Json => println!("{}", render_baseline_status_json(&report)),
-        _ => print!("{}", render_baseline_status_human(&report)),
-    }
-    Ok(())
+    write_report(|out| match options.format {
+        Format::Json => writeln!(out, "{}", render_baseline_status_json(&report)),
+        _ => write!(out, "{}", render_baseline_status_human(&report)),
+    })
 }
 
 /// `baseline refresh --dry-run` (issue #1893): deterministic per-entry refresh preview.
@@ -2988,11 +3489,11 @@ fn run_baseline_status(options: BaselineStatusOptions) -> Result<(), String> {
 /// writes the JSON plan to `<out>/baseline-refresh-plan.json`.
 fn run_baseline_refresh(options: BaselineRefreshOptions) -> Result<(), String> {
     let plan = baseline_refresh_preview(&options.root)?;
-    print!("{}", render_baseline_refresh_human(&plan));
+    write_report(|out| write!(out, "{}", render_baseline_refresh_human(&plan)))?;
     if let Some(out) = &options.out {
         let path = out.join(BASELINE_REFRESH_PLAN_ARTIFACT);
         write_artifact(&path, render_baseline_refresh_json(&plan))?;
-        println!("plan written: {}", repo_path_display(&path));
+        write_report(|out| writeln!(out, "plan written: {}", repo_path_display(&path)))?;
     }
     Ok(())
 }
@@ -3012,10 +3513,12 @@ fn run_baseline_init(options: BaselineInitOptions) -> Result<(), String> {
         )?
     };
     match options.format {
-        Format::Json => println!("{}", render_baseline_init_json(&result, options.dry_run)?),
-        _ => print_baseline_init_human(&result, options.dry_run),
+        Format::Json => {
+            let rendered = render_baseline_init_json(&result, options.dry_run)?;
+            write_report(|out| writeln!(out, "{rendered}"))
+        }
+        _ => write_report(|out| write_baseline_init_human(out, &result, options.dry_run)),
     }
-    Ok(())
 }
 
 const BASELINE_INIT_TRUST_BOUNDARY: &str = "baseline entries are debt records, not safety records; a baseline init pass records pre-existing gaps and does not prove memory safety, UB-free status, Miri-clean status, or site execution";
@@ -3050,59 +3553,85 @@ fn render_baseline_init_json(
     .map_err(|error| format!("render baseline init JSON failed: {error}"))
 }
 
-fn print_baseline_init_human(result: &unsafe_review_core::BaselineInitResult, dry_run: bool) {
+fn write_baseline_init_human(
+    writer: &mut dyn io::Write,
+    result: &unsafe_review_core::BaselineInitResult,
+    dry_run: bool,
+) -> io::Result<()> {
     if dry_run {
-        println!("baseline init: preview (no files written)");
+        writeln!(writer, "baseline init: preview (no files written)")?;
     } else {
-        println!("baseline init: ok");
+        writeln!(writer, "baseline init: ok")?;
     }
-    println!("captured: {} open actionable card(s)", result.captured);
+    writeln!(
+        writer,
+        "captured: {} open actionable card(s)",
+        result.captured
+    )?;
     if !result.cards.is_empty() {
-        println!("debt scope:");
+        writeln!(writer, "debt scope:")?;
         for card in &result.cards {
             let file = repo_path_display(&card.site.location.file);
             let line = card.site.location.line;
             let family = card.operation.family.as_str();
             let hazards: Vec<&str> = card.hazards.iter().map(|h| h.as_str()).collect();
-            println!(
+            writeln!(
+                writer,
                 "  {}  {}:{}  {}  [{}]",
                 card.id.0,
                 file,
                 line,
                 family,
                 hazards.join(", ")
-            );
+            )?;
         }
     }
     if dry_run {
-        println!("would write ledger: {}", result.ledger_path.display());
-        println!("would write snapshot: {}", result.snapshot_path.display());
-        println!("note: preview only; the scanned repository was not modified.");
+        writeln!(
+            writer,
+            "would write ledger: {}",
+            result.ledger_path.display()
+        )?;
+        writeln!(
+            writer,
+            "would write snapshot: {}",
+            result.snapshot_path.display()
+        )?;
+        writeln!(
+            writer,
+            "note: preview only; the scanned repository was not modified."
+        )?;
     } else {
-        println!("ledger: {}", result.ledger_path.display());
-        println!("snapshot: {}", result.snapshot_path.display());
+        writeln!(writer, "ledger: {}", result.ledger_path.display())?;
+        writeln!(writer, "snapshot: {}", result.snapshot_path.display())?;
         if result.ledger_existed {
-            println!(
+            writeln!(
+                writer,
                 "note: ledger already existed; merged existing entries (new entries added, unchanged entries kept)."
-            );
+            )?;
         } else {
-            println!("note: new ledger created.");
+            writeln!(writer, "note: new ledger created.")?;
         }
-        println!();
-        println!("next:");
-        println!(
+        writeln!(writer)?;
+        writeln!(writer, "next:")?;
+        writeln!(
+            writer,
             "  git add {} {}",
             result.ledger_path.display(),
             result.snapshot_path.display()
-        );
-        println!("  git commit -m 'baseline: record pre-existing debt floor'");
-        println!("  # from now on:");
-        println!(
+        )?;
+        writeln!(
+            writer,
+            "  git commit -m 'baseline: record pre-existing debt floor'"
+        )?;
+        writeln!(writer, "  # from now on:")?;
+        writeln!(
+            writer,
             "  unsafe-review check --policy no-new-debt   # fails only when the diff adds or worsens debt"
-        );
+        )?;
     }
-    println!();
-    println!("trust boundary: {BASELINE_INIT_TRUST_BOUNDARY}.");
+    writeln!(writer)?;
+    writeln!(writer, "trust boundary: {BASELINE_INIT_TRUST_BOUNDARY}.")
 }
 
 fn run_baseline_add(options: BaselineAddOptions) -> Result<(), String> {
@@ -3115,16 +3644,18 @@ fn run_baseline_add(options: BaselineAddOptions) -> Result<(), String> {
         options.review_after.as_deref(),
         options.out.as_deref(),
     )?;
-    println!("baseline add: ok");
-    println!("card: {}", options.card_id);
-    println!("owner: {}", options.owner);
-    println!(
-        "trust boundary: baseline entries are debt records, not safety records. Adding a card to the baseline records that the gap pre-existed; it does not prove memory safety, UB-free status, Miri-clean status, or that the unsafe site executed safely."
-    );
-    Ok(())
+    write_report(|writer| {
+        writeln!(writer, "baseline add: ok")?;
+        writeln!(writer, "card: {}", options.card_id)?;
+        writeln!(writer, "owner: {}", options.owner)?;
+        writeln!(
+            writer,
+            "trust boundary: baseline entries are debt records, not safety records. Adding a card to the baseline records that the gap pre-existed; it does not prove memory safety, UB-free status, Miri-clean status, or that the unsafe site executed safely."
+        )
+    })
 }
 
-fn pr_setup(options: ExternalPrSetupOptions) {
+fn pr_setup(options: ExternalPrSetupOptions) -> Result<(), String> {
     let root = shell_path_arg(&options.root);
     let out_dir = shell_path_arg(&options.out_dir);
     let diff_out = shell_path_arg(&options.diff_out);
@@ -3133,43 +3664,59 @@ fn pr_setup(options: ExternalPrSetupOptions) {
         .parent()
         .map(shell_path_arg)
         .unwrap_or_else(|| shell_path_arg(Path::new(".")));
-    println!("unsafe-review pr-setup");
-    println!();
-    println!(
-        "Read-only setup commands for external GitHub PR {}#{}.",
-        options.repo, options.number
-    );
-    println!(
-        "This command did not fetch, checkout, run unsafe-review, execute witnesses, post comments, or edit source."
-    );
-    println!();
-    println!("Capture immutable PR refs:");
-    println!(
-        "  gh pr view {} --repo {} --json baseRefName,baseRefOid,headRefOid",
-        options.number, options.repo
-    );
-    println!();
-    println!("Checkout-based review route (copy as one shell block):");
-    println!(
-        "  git -C {root} fetch origin {} pull/{}/head && git -C {root} checkout --detach {} && unsafe-review pr --root {root} --base-sha {} --head-sha {} --out-dir {out_dir}",
-        options.base_ref, options.number, options.head_sha, options.base_sha, options.head_sha,
-    );
-    println!();
-    println!("Saved raw-diff route (copy as one shell block after checkout):");
-    println!(
-        "  mkdir -p {diff_out_parent} && git -C {root} diff --binary --full-index --output={diff_out} {}...{} && unsafe-review pr --root {root} --diff {diff_out} --out-dir {out_dir}",
-        options.base_sha, options.head_sha,
-    );
-    println!();
-    println!("Inputs kept visible:");
-    println!("  repo: {}", options.repo);
-    println!("  number: {}", options.number);
-    println!("  baseRefName: {}", options.base_ref);
-    println!("  baseRefOid: {}", options.base_sha);
-    println!("  headRefOid: {}", options.head_sha);
-    println!("  out_dir: {}", options.out_dir.display());
-    println!();
-    println!("Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}");
+    write_report(|writer| {
+        writeln!(writer, "unsafe-review pr-setup")?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Read-only setup commands for external GitHub PR {}#{}.",
+            options.repo, options.number
+        )?;
+        writeln!(
+            writer,
+            "This command did not fetch, checkout, run unsafe-review, execute witnesses, post comments, or edit source."
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "Capture immutable PR refs:")?;
+        writeln!(
+            writer,
+            "  gh pr view {} --repo {} --json baseRefName,baseRefOid,headRefOid",
+            options.number, options.repo
+        )?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Checkout-based review route (copy as one shell block):"
+        )?;
+        writeln!(
+            writer,
+            "  git -C {root} fetch origin {} pull/{}/head && git -C {root} checkout --detach {} && unsafe-review pr --root {root} --base-sha {} --head-sha {} --out-dir {out_dir}",
+            options.base_ref, options.number, options.head_sha, options.base_sha, options.head_sha,
+        )?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Saved raw-diff route (copy as one shell block after checkout):"
+        )?;
+        writeln!(
+            writer,
+            "  mkdir -p {diff_out_parent} && git -C {root} diff --binary --full-index --output={diff_out} {}...{} && unsafe-review pr --root {root} --diff {diff_out} --out-dir {out_dir}",
+            options.base_sha, options.head_sha,
+        )?;
+        writeln!(writer)?;
+        writeln!(writer, "Inputs kept visible:")?;
+        writeln!(writer, "  repo: {}", options.repo)?;
+        writeln!(writer, "  number: {}", options.number)?;
+        writeln!(writer, "  baseRefName: {}", options.base_ref)?;
+        writeln!(writer, "  baseRefOid: {}", options.base_sha)?;
+        writeln!(writer, "  headRefOid: {}", options.head_sha)?;
+        writeln!(writer, "  out_dir: {}", options.out_dir.display())?;
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
 fn shell_path_arg(path: &Path) -> String {
@@ -3187,7 +3734,7 @@ fn normalize_shell_path(raw: &str) -> String {
     raw.to_string()
 }
 
-fn print_subcommand_help(target: SubcommandHelpTarget) {
+fn print_subcommand_help(target: SubcommandHelpTarget) -> Result<(), String> {
     match target {
         SubcommandHelpTarget::Check => print_check_help(),
         SubcommandHelpTarget::FirstPr => print_first_pr_help(),
@@ -3201,768 +3748,706 @@ fn print_subcommand_help(target: SubcommandHelpTarget) {
         SubcommandHelpTarget::Init => print_init_help(),
         SubcommandHelpTarget::PrSetup => print_pr_setup_help(),
         SubcommandHelpTarget::Doctor => print_doctor_help(),
+        SubcommandHelpTarget::Scope => print_scope_help(),
+        SubcommandHelpTarget::Work => print_work_help(),
+        SubcommandHelpTarget::Agent => agent::print_agent_help(),
+        SubcommandHelpTarget::Environment => print_environment_help(),
         SubcommandHelpTarget::Badges => print_badges_help(),
         SubcommandHelpTarget::Lsp => print_lsp_help(),
         SubcommandHelpTarget::Support => print_support(),
     }
 }
 
-fn print_init_help() {
-    println!("unsafe-review init: preview a guided repository adoption proposal");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review init [--root .] [--format human|json] [--out <directory>]");
-    println!();
-    println!("Preview-only by default: no repository files are written. The proposal shows");
-    println!("workflow content, conflicts, warnings, rollback guidance, and next commands.");
-    println!("Use `unsafe-review doctor` and `unsafe-review pr` after reviewing the proposal.");
+fn print_scope_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review scope: name the analyzed source state
+
+Usage:
+  unsafe-review scope [--root .] [--staged|--unstaged|--worktree] [--base <ref> [--head <ref>]] \
+         [--format human|json]
+
+Read-only: prints the canonical change-set identity (scope, Git identities,
+included/omitted files, completeness, digest). This reads the selected
+source, including tracked tests and policy, to bind the identity.
+The default scope is --worktree. --base selects a commit range (head defaults
+to HEAD). Identity only: no analysis runs and no safety claim is made."
+        )
+    })
 }
 
-fn print_check_help() {
-    println!("unsafe-review check: advisory diff-scoped unsafe contract review");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review check [--root .] [--base <ref> | --diff <file|->] \
+fn print_work_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review work: review local changes in one screen
+
+Usage:
+  unsafe-review work [--root .] [--staged|--unstaged|--worktree] [--short] \\\n         [--format human|json] [--max-cards <N>]
+
+Advisory review of staged (HEAD -> index), unstaged (index -> worktree),
+or combined worktree changes against HEAD. The default scope is --worktree;
+the chosen scope and its identities headline every run. Same canonical
+cards and renderers as `check`; no PR bundle, no source edits, no hooks.
+Staged review reads index blobs, even after later edits. The combined
+scope includes untracked Rust files. The report lists scope omissions.
+Local snapshots use static evidence only. Re-run if the source changes.")
+    })
+}
+
+fn print_environment_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review environment: name the analyzed configuration envelope
+
+Usage:
+  unsafe-review environment [--root .] [--features <a,b>] [--all-features] \\\n         [--no-default-features] [--no-toolchain-probe] [--no-member-expand] \\\n         [--format human|json]
+
+Read-only: prints the canonical environment identity (workspace, packages,
+targets, feature selection, toolchain facts, unknown inputs, digest).
+At most one feature-selection flag may be given. Identity only: no analysis
+runs, no cards are filtered, and no applicability claim is made.")
+    })
+}
+
+fn print_init_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review init: preview a guided repository adoption proposal
+
+Usage:
+  unsafe-review init [--root .] [--format human|json] [--out <directory>]
+
+Preview-only by default: no repository files are written. The proposal shows
+workflow content, conflicts, warnings, rollback guidance, and next commands.
+Use `unsafe-review doctor` and `unsafe-review pr` after reviewing the proposal."
+        )
+    })
+}
+
+fn print_check_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review check: advisory diff-scoped unsafe contract review
+
+Usage:
+  unsafe-review check [--root .] [--base <ref> | --diff <file|->] \
          [--format human|json|markdown|pr-summary|github-summary|sarif|comment-plan|lsp|witness-plan] \
-         [--short] [--policy advisory|no-new-debt] [--out <file>] [--max-cards <N>]"
-    );
-    println!();
-    println!("Options:");
-    println!(
-        "- --root <dir>     repository or subdirectory to review (default: current directory)"
-    );
-    println!("- --base <ref>     git ref to diff against HEAD; e.g. origin/main");
-    println!("- --diff <file|->  read a unified diff from a file or stdin (-)");
-    println!(
-        "- --format <name>  output format: human (default), json, markdown, pr-summary, github-summary, sarif, comment-plan, lsp, or witness-plan"
-    );
-    println!(
-        "- --short          human output only: one risk-ranked line per card (highest risk first)"
-    );
-    println!(
-        "- --policy <name>  advisory (default, exit 0) or no-new-debt (exit 1 for new/worsened gaps)"
-    );
-    println!("- --out <file>     write rendered output to a file instead of stdout");
-    println!("- --max-cards <N>  stop collecting after N cards");
-    println!("- --json           shorthand for --format json");
-    println!("- --markdown       shorthand for --format markdown");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review check --base origin/main");
-    println!("  unsafe-review check --diff change.diff --format json --out target/cards.json");
-    println!("  unsafe-review check --diff - --format sarif < patch.diff");
-    println!("  unsafe-review check --base origin/main --policy no-new-debt");
-    println!();
-    print_exit_code_footer();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+         [--short] [--policy advisory|no-new-debt] [--out <file>] [--max-cards <N>] [--latency-out <file>] \
+         [--aperture] [--impact] [--stages]
+
+Options:
+- --root <dir>     repository or subdirectory to review (default: current directory)
+- --base <ref>     git ref to diff against HEAD; e.g. origin/main
+- --diff <file|->  read a unified diff from a file or stdin (-)
+- --format <name>  output format: human (default), json, markdown, pr-summary, github-summary, sarif, comment-plan, lsp, or witness-plan
+- --short          human output only: one risk-ranked line per card (highest risk first)
+- --policy <name>  advisory (default, exit 0) or no-new-debt (exit 1 for new/worsened gaps)
+- --out <file>     write rendered output to a file instead of stdout
+- --max-cards <N>  stop collecting after N cards
+- --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)
+- --aperture       append the per-analysis aperture manifest (human/json only)
+- --impact         append the same-owner impact inventory (human/json only)
+- --stages         append the stage/fact-requirement inventory (human/json only)
+- --json           shorthand for --format json
+- --markdown       shorthand for --format markdown
+
+Examples:
+  unsafe-review check --base origin/main
+  unsafe-review check --diff change.diff --format json --out target/cards.json
+  unsafe-review check --diff - --format sarif < patch.diff
+  unsafe-review check --base origin/main --policy no-new-debt
+
+{EXIT_CODE_FOOTER}
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
-fn print_first_pr_help() {
-    println!("unsafe-review first-pr: write a full advisory PR artifact bundle");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review first-pr [--root .] [--base origin/main | --base-sha <sha> [--head-sha <sha>] | --diff <file|->] \
-         [--out-dir target/unsafe-review] [--max-cards <N>]"
-    );
-    println!();
-    println!("  pr       preferred first-run entry point for the same advisory bundle");
-    println!("  review   alias for first-pr");
-    println!();
-    println!("What first-pr writes:");
-    print_first_pr_artifacts_help();
-    println!();
-    println!("Options:");
-    println!("- --root <dir>    repository or subdirectory to review (default: current directory)");
-    println!("- --base <ref>    git ref to diff against HEAD (default: origin/main)");
-    println!("- --base-sha <sha> exact 40-hex base commit SHA for an external PR");
-    println!(
-        "- --head-sha <sha> exact 40-hex expected HEAD SHA; validates the checkout before analysis"
-    );
-    println!("- --diff <file|-> read diff from a file or stdin instead of --base");
-    println!("- --out-dir <dir> directory for all artifacts (default: target/unsafe-review)");
-    println!("- --max-cards <N> stop collecting after N cards");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review pr");
-    println!("  unsafe-review pr --base origin/main");
-    println!(
-        "  unsafe-review pr --root /path/to/repo --base-sha <base-sha> --head-sha <head-sha> --out-dir /path/to/review-kit"
-    );
-    println!("  unsafe-review pr --diff change.diff --out-dir target/review");
-    println!("  unsafe-review review --base origin/main --max-cards 20");
-    println!();
-    println!("External PR setup:");
-    println!(
-        "  gh pr view <number> --repo <owner>/<repo> --json baseRefName,baseRefOid,headRefOid"
-    );
-    println!(
-        "  unsafe-review pr-setup --repo <owner>/<repo> --number <number> --base-ref <base-ref-name> --base-sha <base-sha> --head-sha <head-sha> --root /path/to/repo --out-dir /path/to/review-kit --diff-out /path/to/change.diff"
-    );
-    println!("Checkout-based review route (copy as one shell block):");
-    println!(
-        "  git -C /path/to/repo fetch origin <base-ref-name> pull/<number>/head && git -C /path/to/repo checkout --detach <head-sha> && unsafe-review pr --root /path/to/repo --base-sha <base-sha> --head-sha <head-sha> --out-dir /path/to/review-kit"
-    );
-    println!("Saved raw-diff route (copy as one shell block after checkout):");
-    println!(
-        "  mkdir -p /path/to && git -C /path/to/repo diff --binary --full-index --output=/path/to/change.diff <base-sha>...<head-sha> && unsafe-review pr --root /path/to/repo --diff /path/to/change.diff --out-dir /path/to/review-kit"
-    );
-    println!();
-    print_exit_code_footer();
-    println!("Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}");
-    println!(
-        "unsafe-review does not execute witnesses, post comments, edit source, or enforce blocking policy by default."
-    );
+fn print_first_pr_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review first-pr: write a full advisory PR artifact bundle
+
+Usage:
+  unsafe-review first-pr [--root .] [--base origin/main | --base-sha <sha> [--head-sha <sha>] | --diff <file|->] \
+         [--out-dir target/unsafe-review] [--max-cards <N>] [--latency-out <file>]
+
+  pr       preferred first-run entry point for the same advisory bundle
+  review   alias for first-pr
+
+What first-pr writes:")?;
+        for chunk in FIRST_PR_ARTIFACTS.chunks(4) {
+            writeln!(out, "- {}", chunk.join(", "))?;
+        }
+        writeln!(out, "
+Options:
+- --root <dir>    repository or subdirectory to review (default: current directory)
+- --base <ref>    git ref to diff against HEAD (default: origin/main)
+- --base-sha <sha> exact 40-hex base commit SHA for an external PR
+- --head-sha <sha> exact 40-hex expected HEAD SHA; validates the checkout before analysis
+- --diff <file|-> read diff from a file or stdin instead of --base
+- --out-dir <dir> directory for all artifacts (default: target/unsafe-review)
+- --max-cards <N> stop collecting after N cards
+- --latency-out <file> write a machine-readable phase-latency receipt (diagnostic only)
+
+Examples:
+  unsafe-review pr
+  unsafe-review pr --base origin/main
+  unsafe-review pr --root /path/to/repo --base-sha <base-sha> --head-sha <head-sha> --out-dir /path/to/review-kit
+  unsafe-review pr --diff change.diff --out-dir target/review
+  unsafe-review review --base origin/main --max-cards 20
+
+External PR setup:
+  gh pr view <number> --repo <owner>/<repo> --json baseRefName,baseRefOid,headRefOid
+  unsafe-review pr-setup --repo <owner>/<repo> --number <number> --base-ref <base-ref-name> --base-sha <base-sha> --head-sha <head-sha> --root /path/to/repo --out-dir /path/to/review-kit --diff-out /path/to/change.diff
+Checkout-based review route (copy as one shell block):
+  git -C /path/to/repo fetch origin <base-ref-name> pull/<number>/head && git -C /path/to/repo checkout --detach <head-sha> && unsafe-review pr --root /path/to/repo --base-sha <base-sha> --head-sha <head-sha> --out-dir /path/to/review-kit
+Saved raw-diff route (copy as one shell block after checkout):
+  mkdir -p /path/to && git -C /path/to/repo diff --binary --full-index --output=/path/to/change.diff <base-sha>...<head-sha> && unsafe-review pr --root /path/to/repo --diff /path/to/change.diff --out-dir /path/to/review-kit
+
+{EXIT_CODE_FOOTER}
+Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}
+unsafe-review does not execute witnesses, post comments, edit source, or enforce blocking policy by default.")
+    })
 }
 
-fn print_pr_setup_help() {
-    println!("unsafe-review pr-setup: print read-only external GitHub PR setup commands");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review pr-setup --repo <owner>/<repo> --number <pr> --base-ref <baseRefName> --base-sha <baseRefOid> --head-sha <headRefOid> [--root .] [--out-dir target/unsafe-review] [--diff-out target/unsafe-review/external-pr.diff]"
-    );
-    println!();
-    println!("What pr-setup does:");
-    println!(
-        "- Expands exact PR metadata into copyable checkout, first-pr, and raw-diff commands."
-    );
-    println!(
-        "- Prints commands only; it does not run gh, git, unsafe-review, witnesses, agents, or comments."
-    );
-    println!("- Keeps exact base/head SHAs visible for pilot receipts and review handoffs.");
-    println!();
-    println!("Inputs:");
-    println!("- --repo <owner>/<repo>      GitHub repository slug from `gh pr view --repo`");
-    println!("- --number <pr>             GitHub PR number");
-    println!("- --base-ref <baseRefName>  base branch name reported by `gh pr view`");
-    println!("- --base-sha <baseRefOid>   exact 40-hex base commit SHA");
-    println!("- --head-sha <headRefOid>   exact 40-hex head commit SHA");
-    println!("- --root <dir>              local checkout path to use in printed commands");
-    println!(
-        "- --out-dir <dir>           advisory bundle path; relative values resolve from the current directory"
-    );
-    println!(
-        "- --diff-out <file>         raw diff path; relative values resolve from the current directory"
-    );
-    println!();
-    println!("Example:");
-    println!("  gh pr view 827 --repo tokio-rs/bytes --json baseRefName,baseRefOid,headRefOid");
-    println!(
-        "  unsafe-review pr-setup --repo tokio-rs/bytes --number 827 --base-ref main --base-sha <baseRefOid> --head-sha <headRefOid> --root /path/to/bytes --out-dir target/external-pilots/bytes-pr827/first-pr --diff-out target/external-pilots/bytes-pr827.diff"
-    );
-    println!();
-    println!("Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_pr_setup_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review pr-setup: print read-only external GitHub PR setup commands
+
+Usage:
+  unsafe-review pr-setup --repo <owner>/<repo> --number <pr> --base-ref <baseRefName> --base-sha <baseRefOid> --head-sha <headRefOid> [--root .] [--out-dir target/unsafe-review] [--diff-out target/unsafe-review/external-pr.diff]
+
+What pr-setup does:
+- Expands exact PR metadata into copyable checkout, first-pr, and raw-diff commands.
+- Prints commands only; it does not run gh, git, unsafe-review, witnesses, agents, or comments.
+- Keeps exact base/head SHAs visible for pilot receipts and review handoffs.
+
+Inputs:
+- --repo <owner>/<repo>      GitHub repository slug from `gh pr view --repo`
+- --number <pr>             GitHub PR number
+- --base-ref <baseRefName>  base branch name reported by `gh pr view`
+- --base-sha <baseRefOid>   exact 40-hex base commit SHA
+- --head-sha <headRefOid>   exact 40-hex head commit SHA
+- --root <dir>              local checkout path to use in printed commands
+- --out-dir <dir>           advisory bundle path; relative values resolve from the current directory
+- --diff-out <file>         raw diff path; relative values resolve from the current directory
+
+Example:
+  gh pr view 827 --repo tokio-rs/bytes --json baseRefName,baseRefOid,headRefOid
+  unsafe-review pr-setup --repo tokio-rs/bytes --number 827 --base-ref main --base-sha <baseRefOid> --head-sha <headRefOid> --root /path/to/bytes --out-dir target/external-pilots/bytes-pr827/first-pr --diff-out target/external-pilots/bytes-pr827.diff
+
+Trust boundary: always advisory; {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
-fn print_first_pr_artifacts_help() {
-    for chunk in FIRST_PR_ARTIFACTS.chunks(4) {
-        println!("- {}", chunk.join(", "));
-    }
+fn print_pilot_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review pilot: quick diff review capped at 5 cards
+
+Usage:
+  unsafe-review pilot [--root .] [--base <ref> | --diff <file|->] [--max-cards <N>]
+
+What pilot does:
+- Same diff-scoped analysis as `check`, but defaults --max-cards to 5 for a fast first look.
+- Accepts all `check` flags except --policy (always advisory) and --out.
+
+Examples:
+  unsafe-review pilot --base origin/main
+  unsafe-review pilot --diff change.diff --format json
+  unsafe-review pilot --base origin/main --max-cards 10
+
+{EXIT_CODE_FOOTER}
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_pilot_help() {
-    println!("unsafe-review pilot: quick diff review capped at 5 cards");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review pilot [--root .] [--base <ref> | --diff <file|->] [--max-cards <N>]");
-    println!();
-    println!("What pilot does:");
-    println!(
-        "- Same diff-scoped analysis as `check`, but defaults --max-cards to 5 for a fast first look."
-    );
-    println!("- Accepts all `check` flags except --policy (always advisory) and --out.");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review pilot --base origin/main");
-    println!("  unsafe-review pilot --diff change.diff --format json");
-    println!("  unsafe-review pilot --base origin/main --max-cards 10");
-    println!();
-    print_exit_code_footer();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+const LOCAL_CARD_HELP: &str = "For a card from work or agent tasks, select the same source with
+--staged, --unstaged or --worktree. Add --changeset <digest> to
+reject a stale selection. The digest comes from the local report.";
+
+fn print_explain_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review explain: show full detail for a single ReviewCard
+
+Usage:
+  unsafe-review explain [--root .] [--format markdown|json] <card-id>
+
+Options:
+- --root <dir>    repository root (default: current directory)
+- --format <name> markdown (default) or json
+- --json          shorthand for --format json
+- --markdown      shorthand for --format markdown
+
+{LOCAL_CARD_HELP}
+
+Examples:
+  unsafe-review explain UR-abc123-c1
+  unsafe-review explain --format markdown UR-abc123-c1
+  unsafe-review explain --json --root /path/to/repo UR-abc123-c1
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_explain_help() {
-    println!("unsafe-review explain: show full detail for a single ReviewCard");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review explain [--root .] [--format json|markdown] <card-id>");
-    println!();
-    println!("Options:");
-    println!("- --root <dir>    repository root (default: current directory)");
-    println!("- --format <name> json (default) or markdown");
-    println!("- --json          shorthand for --format json");
-    println!("- --markdown      shorthand for --format markdown");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review explain UR-abc123-c1");
-    println!("  unsafe-review explain --format markdown UR-abc123-c1");
-    println!("  unsafe-review explain --json --root /path/to/repo UR-abc123-c1");
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_context_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review context: emit an LLM-ready context packet for a card or file range
+
+Usage:
+  unsafe-review context [--root .] [--json] <card-id>
+  unsafe-review context [--root .] --file <path> --lines Y-Z [--changed-only] --json
+
+Options:
+- --root <dir>      repository root (default: current directory)
+- --json            output format (context only supports json)
+- --file <path>     file path for file-range scan mode
+- --lines Y-Z       line range to include in the context packet
+- --changed-only    restrict to changed lines within the range
+
+{LOCAL_CARD_HELP}
+
+Examples:
+  unsafe-review context --json UR-abc123-c1
+  unsafe-review context --root /path/to/repo --json UR-abc123-c1
+  unsafe-review context --file src/lib.rs --lines 10-50 --json
+  unsafe-review context --file src/lib.rs --lines 10-50 --changed-only --json
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_context_help() {
-    println!("unsafe-review context: emit an LLM-ready context packet for a card or file range");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review context [--root .] [--json] <card-id>");
-    println!(
-        "  unsafe-review context [--root .] --file <path> --lines Y-Z [--changed-only] --json"
-    );
-    println!();
-    println!("Options:");
-    println!("- --root <dir>      repository root (default: current directory)");
-    println!("- --json            output format (context only supports json)");
-    println!("- --file <path>     file path for file-range scan mode");
-    println!("- --lines Y-Z       line range to include in the context packet");
-    println!("- --changed-only    restrict to changed lines within the range");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review context --json UR-abc123-c1");
-    println!("  unsafe-review context --root /path/to/repo --json UR-abc123-c1");
-    println!("  unsafe-review context --file src/lib.rs --lines 10-50 --json");
-    println!("  unsafe-review context --file src/lib.rs --lines 10-50 --changed-only --json");
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
-}
+fn print_confirm_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review confirm: route and optionally execute a witness for a ReviewCard
 
-fn print_confirm_help() {
-    println!("unsafe-review confirm: route and optionally execute a witness for a ReviewCard");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review confirm <card-id> --dry-run [--author <owner>] [--root .] \
+Usage:
+  unsafe-review confirm <card-id> --dry-run [--author <owner>] [--root .] \
          [--base <ref> | --diff <file>] [--expires-at <YYYY-MM-DD>] \
-         [--timeout-seconds 600] [--command <override>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review confirm <card-id> --allow-heavy --author <owner> [--root .] \
+         [--timeout-seconds 600] [--command <override>] [--out <file>]
+  unsafe-review confirm <card-id> --allow-heavy --author <owner> [--root .] \
          [--base <ref> | --diff <file>] [--expires-at <YYYY-MM-DD>] \
-         [--timeout-seconds 600] [--command <override>] [--out <file>]"
-    );
-    println!();
-    println!("Options:");
-    println!("- --dry-run            preview the routed witness command without executing it");
-    println!(
-        "- --allow-heavy        execute the routed witness command (required opt-in; never default)"
-    );
-    println!(
-        "- --author <owner>     who is running the confirmation (required with --allow-heavy)"
-    );
-    println!("- --root <dir>         repository root (default: current directory)");
-    println!("- --base <ref>         git ref to diff against HEAD");
-    println!("- --diff <file>        read diff from a file");
-    println!("- --expires-at <date>  expiry date for the witness receipt (YYYY-MM-DD)");
-    println!("- --timeout-seconds N  witness timeout in seconds (default: 600)");
-    println!("- --command <cmd>      override the routed witness command");
-    println!("- --out <file>         write the receipt to a file instead of stdout");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review confirm UR-abc123-c1 --dry-run");
-    println!(
-        "  unsafe-review confirm UR-abc123-c1 --allow-heavy --author alice --expires-at 2026-12-31"
-    );
-    println!();
-    println!("Trust boundary:");
-    println!(
-        "- confirm executes the routed witness command only with --allow-heavy; unsafe-review never executes witnesses by default."
-    );
-    println!("- --dry-run previews the confirmation step without executing.");
-    println!("- {FIRST_RUN_TRUST_BOUNDARY}");
+         [--timeout-seconds 600] [--command <override>] [--out <file>]
+
+Options:
+- --dry-run            preview the routed witness command without executing it
+- --allow-heavy        execute the routed witness command (required opt-in; never default)
+- --author <owner>     who is running the confirmation (required with --allow-heavy)
+- --root <dir>         repository root (default: current directory)
+- --base <ref>         git ref to diff against HEAD
+- --diff <file>        read diff from a file
+- --expires-at <date>  expiry date for the witness receipt (YYYY-MM-DD)
+- --timeout-seconds N  witness timeout in seconds (default: 600)
+- --command <cmd>      override the routed witness command
+- --out <file>         write the receipt to a file instead of stdout
+
+Examples:
+  unsafe-review confirm UR-abc123-c1 --dry-run
+  unsafe-review confirm UR-abc123-c1 --allow-heavy --author alice --expires-at 2026-12-31
+
+Trust boundary:
+- confirm executes the routed witness command only with --allow-heavy; unsafe-review never executes witnesses by default.
+- --dry-run previews the confirmation step without executing.
+- {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
-fn print_receipt_help() {
-    println!("unsafe-review receipt: manage witness receipts for ReviewCards");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review receipt template <card-id> --tool <lane> \
+fn print_receipt_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review receipt: manage witness receipts for ReviewCards
+
+Usage:
+  unsafe-review receipt template <card-id> --tool <lane> \
          --strength <level> --author <owner> --recorded-at <utc> \
          --expires-at <date> [--summary <text>] [--command <text>] \
-         [--limitation <text>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review receipt import-miri <card-id> --log <file> \
+         [--limitation <text>] [--out <file>]
+  unsafe-review receipt import-miri <card-id> --log <file> \
          --author <owner> --recorded-at <utc> --expires-at <date> \
-         --command <cmd> [--limitation <text>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review receipt import-careful <card-id> --log <file> \
+         --command <cmd> [--limitation <text>] [--out <file>]
+  unsafe-review receipt import-careful <card-id> --log <file> \
          --author <owner> --recorded-at <utc> --expires-at <date> \
-         --command <cmd> [--limitation <text>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review receipt import-sanitizer <card-id> --tool asan|msan|tsan|lsan \
+         --command <cmd> [--limitation <text>] [--out <file>]
+  unsafe-review receipt import-sanitizer <card-id> --tool asan|msan|tsan|lsan \
          --log <file> --author <owner> --recorded-at <utc> --expires-at <date> \
-         --command <cmd> [--allow-runtime] [--limitation <text>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review receipt import-concurrency <card-id> --tool loom|shuttle \
+         --command <cmd> [--allow-runtime] [--limitation <text>] [--out <file>]
+  unsafe-review receipt import-concurrency <card-id> --tool loom|shuttle \
          --log <file> --author <owner> --recorded-at <utc> --expires-at <date> \
-         --command <cmd> [--limitation <text>] [--out <file>]"
-    );
-    println!(
-        "  unsafe-review receipt import-proof <card-id> --tool kani|crux \
+         --command <cmd> [--limitation <text>] [--out <file>]
+  unsafe-review receipt import-proof <card-id> --tool kani|crux \
          --log <file> --author <owner> --recorded-at <utc> --expires-at <date> \
-         --command <cmd> [--limitation <text>] [--out <file>]"
-    );
-    println!("  unsafe-review receipt validate [--root .]");
-    println!(
-        "  unsafe-review receipt audit [--root .] [--base <ref> | --diff <file>] \
-         [--format json|markdown] [--out <file>] [--max-cards <N>]"
-    );
-    println!();
-    println!("Subcommands:");
-    println!("- template         emit a receipt skeleton for manual authoring");
-    println!("- import-miri      import a saved cargo-miri test log as a witness receipt");
-    println!("- import-careful   import a saved cargo-careful test log as a witness receipt");
-    println!(
-        "- import-sanitizer  import a saved sanitizer (asan/msan/tsan/lsan) log as a witness receipt"
-    );
-    println!(
-        "- import-concurrency import a saved concurrency-checker (loom/shuttle) log as a witness receipt"
-    );
-    println!(
-        "- import-proof      import a saved formal-proof tool (kani/crux) log as a witness receipt"
-    );
-    println!("- validate         validate all receipts in .unsafe-review/receipts/");
-    println!("- audit            check receipt coverage for cards found in a diff or repo scan");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review receipt import-miri UR-abc123-c1 \\");
-    println!("    --log target/miri-output.txt --author alice \\");
-    println!("    --recorded-at 2026-06-10T12:00:00Z --expires-at 2026-12-31 \\");
-    println!("    --command 'cargo +nightly miri test'");
-    println!("  unsafe-review receipt validate");
-    println!("  unsafe-review receipt audit --base origin/main --format markdown");
-    println!();
-    println!("Trust boundary:");
-    println!(
-        "- Receipts record external evidence; they do not prove memory safety or UB-free status."
-    );
-    println!("- {FIRST_RUN_TRUST_BOUNDARY}");
+         --command <cmd> [--limitation <text>] [--out <file>]
+  unsafe-review receipt validate [--root .]
+  unsafe-review receipt audit [--root .] [--base <ref> | --diff <file>] \
+         [--format json|markdown] [--out <file>] [--max-cards <N>]
+
+Subcommands:
+- template         emit a receipt skeleton for manual authoring
+- import-miri      import a saved cargo-miri test log as a witness receipt
+- import-careful   import a saved cargo-careful test log as a witness receipt
+- import-sanitizer  import a saved sanitizer (asan/msan/tsan/lsan) log as a witness receipt
+- import-concurrency import a saved concurrency-checker (loom/shuttle) log as a witness receipt
+- import-proof      import a saved formal-proof tool (kani/crux) log as a witness receipt
+- validate         validate all receipts in .unsafe-review/receipts/
+- audit            check receipt coverage for cards found in a diff or repo scan
+
+Examples:
+  unsafe-review receipt import-miri UR-abc123-c1 \\
+    --log target/miri-output.txt --author alice \\
+    --recorded-at 2026-06-10T12:00:00Z --expires-at 2026-12-31 \\
+    --command 'cargo +nightly miri test'
+  unsafe-review receipt validate
+  unsafe-review receipt audit --base origin/main --format markdown
+
+Trust boundary:
+- Receipts record external evidence; they do not prove memory safety or UB-free status.
+- {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_outcome_help() {
-    println!("unsafe-review outcome: compare two cards.json snapshots");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review outcome --before <cards.json> --after <cards.json> \
-         [--format json|markdown] [--out <file>]"
-    );
-    println!();
-    println!("Options:");
-    println!("- --before <file>  path to the baseline cards.json snapshot");
-    println!("- --after <file>   path to the updated cards.json snapshot");
-    println!("- --format <name>  json (default) or markdown");
-    println!("- --json           shorthand for --format json");
-    println!("- --markdown       shorthand for --format markdown");
-    println!("- --out <file>     write rendered output to a file instead of stdout");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review outcome --before before/cards.json --after after/cards.json");
-    println!(
-        "  unsafe-review outcome --before before/cards.json --after after/cards.json --format markdown --out outcome.md"
-    );
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_outcome_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review outcome: compare two cards.json snapshots
+
+Usage:
+  unsafe-review outcome --before <cards.json> --after <cards.json> \
+         [--format json|markdown] [--out <file>]
+
+Options:
+- --before <file>  path to the baseline cards.json snapshot
+- --after <file>   path to the updated cards.json snapshot
+- --format <name>  json (default) or markdown
+- --json           shorthand for --format json
+- --markdown       shorthand for --format markdown
+- --out <file>     write rendered output to a file instead of stdout
+
+Examples:
+  unsafe-review outcome --before before/cards.json --after after/cards.json
+  unsafe-review outcome --before before/cards.json --after after/cards.json --format markdown --out outcome.md
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
-fn print_policy_help() {
-    println!("unsafe-review policy: advisory policy simulation");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review policy report [--root .] [--base <ref> | --diff <file>] \
-         [--format json|markdown] [--out <file>] [--max-cards <N>]"
-    );
-    println!();
-    println!("Subcommands:");
-    println!("- report   show which cards would trigger a no-new-debt policy gate");
-    println!();
-    println!("Options:");
-    println!("- --root <dir>    repository root (default: current directory)");
-    println!("- --base <ref>    git ref to diff against HEAD");
-    println!("- --diff <file>   read diff from a file");
-    println!("- --format <name> json (default) or markdown");
-    println!("- --out <file>    write rendered output to a file instead of stdout");
-    println!("- --max-cards <N> stop collecting after N cards");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review policy report --base origin/main");
-    println!("  unsafe-review policy report --diff change.diff --format markdown");
-    println!();
-    println!("Trust boundary:");
-    println!("- Policy report is advisory simulation only; it does not enforce gating.");
-    println!("- {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_policy_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review policy: advisory policy simulation
+
+Usage:
+  unsafe-review policy report [--root .] [--base <ref> | --diff <file>] \
+         [--format json|markdown] [--out <file>] [--max-cards <N>]
+
+Subcommands:
+- report   show which cards would trigger a no-new-debt policy gate
+
+Options:
+- --root <dir>    repository root (default: current directory)
+- --base <ref>    git ref to diff against HEAD
+- --diff <file>   read diff from a file
+- --format <name> json (default) or markdown
+- --out <file>    write rendered output to a file instead of stdout
+- --max-cards <N> stop collecting after N cards
+
+Examples:
+  unsafe-review policy report --base origin/main
+  unsafe-review policy report --diff change.diff --format markdown
+
+Trust boundary:
+- Policy report is advisory simulation only; it does not enforce gating.
+- {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_doctor_help() {
-    println!("unsafe-review doctor: check the repository setup");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review doctor [--root .]");
-    println!();
-    println!("Options:");
-    println!("- --root <dir>  repository root to inspect (default: current directory)");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review doctor");
-    println!("  unsafe-review doctor --root /path/to/repo");
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_doctor_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review doctor: check the repository setup
+
+Usage:
+  unsafe-review doctor [--root .]
+
+Options:
+- --root <dir>  repository root to inspect (default: current directory)
+
+Examples:
+  unsafe-review doctor
+  unsafe-review doctor --root /path/to/repo
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_badges_help() {
-    println!("unsafe-review badges: generate badge JSON files for the repository");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review badges [--root .] [--out badges]");
-    println!();
-    println!("Options:");
-    println!("- --root <dir>  repository root to scan (default: current directory)");
-    println!("- --out <dir>   output directory for badge JSON files (default: badges)");
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review badges");
-    println!("  unsafe-review badges --root /path/to/repo --out target/badges");
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_badges_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review badges: generate badge JSON files for the repository
+
+Usage:
+  unsafe-review badges [--root .] [--out badges]
+
+Options:
+- --root <dir>  repository root to scan (default: current directory)
+- --out <dir>   output directory for badge JSON files (default: badges)
+
+Examples:
+  unsafe-review badges
+  unsafe-review badges --root /path/to/repo --out target/badges
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}"
+        )
+    })
 }
 
-fn print_lsp_help() {
-    println!("unsafe-review lsp: start the Language Server Protocol server");
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review lsp");
-    println!();
-    println!("What lsp does:");
-    println!(
-        "- Starts a live Language Server Protocol server over stdio that re-analyzes the workspace on open/save/change and publishes diagnostics, hovers, code actions, and commands (SPEC-0018)."
-    );
-    println!(
-        "- This is distinct from the saved lsp.json batch projection emitted by first-pr (SPEC-0012); the live server is the editor-integration entrypoint."
-    );
-    println!();
-    println!("Examples:");
-    println!("  unsafe-review lsp");
-    println!();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
+fn print_lsp_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review lsp: start the Language Server Protocol server
+
+Usage:
+  unsafe-review lsp
+
+What lsp does:
+- Starts a live Language Server Protocol server over stdio that re-analyzes the workspace on open/save/change and publishes diagnostics, hovers, code actions, and commands (SPEC-0018).
+- This is distinct from the saved lsp.json batch projection emitted by first-pr (SPEC-0012); the live server is the editor-integration entrypoint.
+
+Examples:
+  unsafe-review lsp
+
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}")
+    })
 }
 
-fn print_baseline_help() {
-    println!("unsafe-review baseline: record pre-existing debt as the coverage floor (SPEC-0030)");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review baseline init [--root .] [--out policy/unsafe-review-baseline.toml] [--review-after YYYY-MM-DD] [--dry-run] [--format human|json]"
-    );
-    println!(
-        "  unsafe-review baseline add --card-id <UR-...-cN> --owner <name> --reason <text> --evidence <text> [--root .] [--review-after YYYY-MM-DD] [--out policy/unsafe-review-baseline.toml]"
-    );
-    println!("  unsafe-review baseline status [--root .] [--format human|json]");
-    println!(
-        "  unsafe-review baseline refresh --dry-run [--root .] [--out target/baseline-refresh]"
-    );
-    println!();
-    println!("What baseline does:");
-    println!(
-        "- `init` scans the repo for open actionable cards and records each as a baseline ledger entry with its current coverage state in the snapshot."
-    );
-    println!(
-        "- `init --dry-run` previews the same ledger and snapshot plan without writing repository files; `--format json` emits the same proposal fields in machine-readable form."
-    );
-    println!(
-        "- `add` adds or updates a single ledger entry and its snapshot state without rescanning the entire ledger."
-    );
-    println!(
-        "- `status` is a read-only health report: it classifies every ledger entry (and every unbaselined open actionable card) into one of ten SPEC-0030 buckets — active_unchanged, active_improved, active_worsened, resolved, review_due, snapshot_missing_or_invalid, duplicate_or_conflicting_entry, suppression_overlap, identity_unmatched, new_unbaselined."
-    );
-    println!(
-        "- `refresh --dry-run` previews the per-entry action a maintainer could take (keep, update_snapshot, mark_resolved, advance_review_after, add_new_debt, conflict); it leaves repository policy, source, and snapshot state unchanged, writing a plan artifact only when --out is explicitly given, and there is no apply mode."
-    );
-    println!(
-        "- The baseline ledger is `policy/unsafe-review-baseline.toml`; the snapshot is `policy/unsafe-review-baseline-snapshot.toml`."
-    );
-    println!();
-    println!("Brownfield onboarding:");
-    println!("  unsafe-review baseline init --dry-run --format json");
-    println!("  unsafe-review baseline init");
-    println!(
-        "  git add policy/unsafe-review-baseline.toml policy/unsafe-review-baseline-snapshot.toml"
-    );
-    println!("  git commit -m 'baseline: record pre-existing debt floor'");
-    println!("  # from now on:");
-    println!("  unsafe-review check --policy no-new-debt");
-    println!("  # to check ledger health before refreshing it:");
-    println!("  unsafe-review baseline status");
-    println!();
-    println!("Trust boundary:");
-    println!(
-        "- Baseline entries are debt records, not safety records. A baseline init pass means only that the open actionable gaps were recorded as pre-existing debt."
-    );
-    println!(
-        "- Adding a card to the baseline does not prove memory safety, UB-free status, Miri-clean status, or that any unsafe site executed safely."
-    );
-    println!(
-        "- `status` and `refresh --dry-run` are read-only: they classify existing SPEC-0030 movement/ledger signals. `status` writes nothing. `refresh` never edits policy, source, or snapshot files, and writes a plan artifact only when --out is explicitly given."
-    );
-    println!(
-        "- unsafe-review does not execute witnesses, post comments, edit source, run an agent, or enforce blocking policy by default."
-    );
+fn print_baseline_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review baseline: record pre-existing debt as the coverage floor (SPEC-0030)
+
+Usage:
+  unsafe-review baseline init [--root .] [--out policy/unsafe-review-baseline.toml] [--review-after YYYY-MM-DD] [--dry-run] [--format human|json]
+  unsafe-review baseline add --card-id <UR-...-cN> --owner <name> --reason <text> --evidence <text> [--root .] [--review-after YYYY-MM-DD] [--out policy/unsafe-review-baseline.toml]
+  unsafe-review baseline status [--root .] [--format human|json]
+  unsafe-review baseline refresh --dry-run [--root .] [--out target/baseline-refresh]
+
+What baseline does:
+- `init` scans the repo for open actionable cards and records each as a baseline ledger entry with its current coverage state in the snapshot.
+- `init --dry-run` previews the same ledger and snapshot plan without writing repository files; `--format json` emits the same proposal fields in machine-readable form.
+- `add` adds or updates a single ledger entry and its snapshot state without rescanning the entire ledger.
+- `status` is a read-only health report: it classifies every ledger entry (and every unbaselined open actionable card) into one of ten SPEC-0030 buckets — active_unchanged, active_improved, active_worsened, resolved, review_due, snapshot_missing_or_invalid, duplicate_or_conflicting_entry, suppression_overlap, identity_unmatched, new_unbaselined.
+- `refresh --dry-run` previews the per-entry action a maintainer could take (keep, update_snapshot, mark_resolved, advance_review_after, add_new_debt, conflict); it leaves repository policy, source, and snapshot state unchanged, writing a plan artifact only when --out is explicitly given, and there is no apply mode.
+- The baseline ledger is `policy/unsafe-review-baseline.toml`; the snapshot is `policy/unsafe-review-baseline-snapshot.toml`.
+
+Brownfield onboarding:
+  unsafe-review baseline init --dry-run --format json
+  unsafe-review baseline init
+  git add policy/unsafe-review-baseline.toml policy/unsafe-review-baseline-snapshot.toml
+  git commit -m 'baseline: record pre-existing debt floor'
+  # from now on:
+  unsafe-review check --policy no-new-debt
+  # to check ledger health before refreshing it:
+  unsafe-review baseline status
+
+Trust boundary:
+- Baseline entries are debt records, not safety records. A baseline init pass means only that the open actionable gaps were recorded as pre-existing debt.
+- Adding a card to the baseline does not prove memory safety, UB-free status, Miri-clean status, or that any unsafe site executed safely.
+- `status` and `refresh --dry-run` are read-only: they classify existing SPEC-0030 movement/ledger signals. `status` writes nothing. `refresh` never edits policy, source, or snapshot files, and writes a plan artifact only when --out is explicitly given.
+- unsafe-review does not execute witnesses, post comments, edit source, run an agent, or enforce blocking policy by default.")
+    })
 }
 
-fn print_help() {
-    println!("unsafe-review: cheap unsafe contract review for Rust");
-    println!();
-    println!(
-        "unsafe-review finds unsafe Rust changes missing a safety contract, guard, test, or witness."
-    );
-    println!();
-    println!("Usage:");
-    println!("  unsafe-review <command> [flags]");
-    println!("  unsafe-review <command> --help    full flags and examples for one command");
-    println!();
-    println!("Start here:");
-    println!(
-        "  unsafe-review doctor                    check this repository is set up for review"
-    );
-    println!(
-        "  unsafe-review init                      preview a guided, read-only adoption proposal"
-    );
-    println!(
-        "  unsafe-review pr                        review the current PR and write the bundle"
-    );
-    println!("  unsafe-review check --base origin/main  advisory review of the current diff");
-    println!();
-    println!("Review a change:");
-    println!("  check     advisory review of a diff; the core command");
-    println!("  pr        first-run PR review bundle: auto-detects root and base ref");
-    println!("  first-pr  same bundle as `pr`, with inputs passed explicitly (compatibility name)");
-    println!("  review    alias for first-pr");
-    println!("  pilot     quick diff review capped at 5 cards");
-    println!("  repo      advisory review of every Rust file under --root, not a diff");
-    println!("  pr-setup  print read-only external GitHub PR checkout and raw-diff commands");
-    println!();
-    println!("Inspect a finding:");
-    println!("  explain   show full detail for a single ReviewCard");
-    println!("  context   emit an LLM-ready context packet for a card or file range");
-    println!("  badges    generate badge JSON files for the repository");
-    println!("  lsp       start the Language Server Protocol server over stdio for editors");
-    println!();
-    println!("Track and discharge coverage debt:");
-    println!(
-        "  baseline  record pre-existing debt as the coverage floor (init/add/status/refresh)"
-    );
-    println!("  policy    advisory no-new-debt policy simulation report");
-    println!("  outcome   compare two cards.json snapshots for movement");
-    println!(
-        "  confirm   route a witness for one card: `confirm <card-id> --dry-run|--allow-heavy`"
-    );
-    println!(
-        "            executes the routed witness command only with --allow-heavy; never default;"
-    );
-    println!("            --dry-run previews without executing");
-    println!("  receipt   create, import, validate, and audit witness receipts");
-    println!("            `receipt-template` is a compatibility name for `receipt template`");
-    println!("  candidate import and project manual advisory candidates");
-    println!();
-    println!("Repository posture:");
-    println!("  doctor    check the repository setup");
-    println!("  init      preview repository adoption without writing files");
-    println!("  support   print the current support tiers and advisory posture");
-    println!();
-    println!("Flags may be passed as `--flag value` or `--flag=value`.");
-    println!();
-    print_exit_code_footer();
-    println!("Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}");
-    println!(
-        "unsafe-review does not run witnesses, post comments, edit source, or block by default."
-    );
+fn print_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(
+            out,
+            "unsafe-review: cheap unsafe contract review for Rust
+
+unsafe-review finds unsafe Rust changes missing a safety contract, guard, test, or witness.
+
+Usage:
+  unsafe-review <command> [flags]
+  unsafe-review <command> --help    full flags and examples for one command
+
+Start here:
+  unsafe-review doctor                    check this repository is set up for review
+  unsafe-review init                      preview a guided, read-only adoption proposal
+  unsafe-review pr                        review the current PR and write the bundle
+  unsafe-review check --base origin/main  advisory review of the current diff
+
+Review a change:
+  check        advisory review of a diff; the core command
+  pr           first-run PR review bundle: auto-detects root and base ref
+  first-pr     same bundle as `pr`, with inputs passed explicitly (compatibility name)
+  review       alias for first-pr
+  pilot        quick diff review capped at 5 cards
+  repo         advisory review of every Rust file under --root, not a diff
+  scope        name the analyzed source state (read-only change-set identity)
+  work         review staged, unstaged, or combined local changes in one screen
+  agent        machine task index over local changes for LLM consumers
+  environment  name the analyzed configuration envelope (read-only)
+  pr-setup     print read-only external GitHub PR checkout and raw-diff commands
+
+Inspect a finding:
+  explain      show full detail for a single ReviewCard
+  context      emit an LLM-ready context packet for a card or file range
+  badges       generate badge JSON files for the repository
+  lsp          start the Language Server Protocol server over stdio for editors
+
+Track and discharge coverage debt:
+  baseline     record pre-existing debt as the coverage floor (init/add/status/refresh)
+  policy       advisory no-new-debt policy simulation report
+  outcome      compare two cards.json snapshots for movement
+  confirm      route a witness for one card: `confirm <card-id> --dry-run|--allow-heavy`
+            executes the routed witness command only with --allow-heavy; never default;
+            --dry-run previews without executing
+  receipt      create, import, validate, and audit witness receipts
+            `receipt-template` is a compatibility name for `receipt template`
+  candidate    import and project manual advisory candidates
+
+Repository posture:
+  doctor       check the repository setup
+  init         preview repository adoption without writing files
+  support      print the current support tiers and advisory posture
+
+Flags may be passed as `--flag value` or `--flag=value`.
+
+{EXIT_CODE_FOOTER}
+Trust boundary: {FIRST_RUN_TRUST_BOUNDARY}
+unsafe-review does not run witnesses, post comments, edit source, or block by default."
+        )
+    })
 }
 
-fn print_repo_help() {
-    println!("unsafe-review repo: advisory unsafe contract review for a whole Rust repo");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review repo [--root .] [--include glob] [--exclude glob] [--list-files|--dry-run] [--progress] [--timeout-seconds N] [--respect-gitignore|--no-respect-gitignore] [--large-repo-ignores|--no-large-repo-ignores] [--max-files N] [--format human|json|markdown|pr-summary|github-summary|sarif|comment-plan|lsp|witness-plan] [--short] [--policy advisory|no-new-debt] [--out file] [--max-cards N]"
-    );
-    println!();
-    println!("What repo scans today:");
-    println!("- Discovers *.rs files under --root, defaulting to the current directory.");
-    println!(
-        "- Discovery respects gitignore files by default and skips .git, .github, .unsafe-review*, target, node_modules, vendor, build, dist, and generated directories."
-    );
-    println!(
-        "- Discovery also skips large-repo directories (node_modules, vendor, build, dist, generated) by default; use --no-large-repo-ignores to include them."
-    );
-    println!(
-        "- Repo mode scans the selected Rust files; --base and --diff are accepted by the shared parser but do not make repo a diff-only scan."
-    );
-    println!("- Use check or first-pr when you want changed-file review from --base or --diff.");
-    println!();
-    println!("Options:");
-    println!("- --root <dir> chooses the repository or subdirectory to scan.");
-    println!("- --include <glob> adds a root-relative Rust file include filter.");
-    println!("- --exclude <glob> removes root-relative Rust files from the selection.");
-    println!(
-        "- --respect-gitignore is the default; --no-respect-gitignore includes ignored Rust files."
-    );
-    println!(
-        "- --large-repo-ignores is the default; --no-large-repo-ignores disables the large-repo directory skip set."
-    );
-    println!(
-        "- --list-files prints selected Rust files and exits without analysis; --dry-run is an alias."
-    );
-    println!("- With --list-files, --format supports human, json, or markdown output.");
-    println!("- --progress prints scan-status heartbeats to stderr during analysis.");
-    println!(
-        "- --timeout-seconds <N> stops analysis after roughly N seconds at repo event boundaries."
-    );
-    println!("- --max-files <N> truncates the selected file list before analysis.");
-    println!(
-        "- --format <name> chooses human, json, markdown, pr-summary, github-summary, sarif, comment-plan, lsp, or witness-plan output."
-    );
-    println!(
-        "- --short renders one risk-ranked line per card (highest risk first); human output only."
-    );
-    println!(
-        "- --policy advisory is the default; --policy no-new-debt exits 1 for new or worsened coverage gaps."
-    );
-    println!("- --out <file> writes the rendered report to a file instead of stdout.");
-    println!("- --max-cards <N> stops after N cards are collected; it does not limit discovery.");
-    println!();
-    println!("Large-repo guidance:");
-    println!(
-        "- Prefer scoped roots or include/exclude filters such as --include 'src/**/*.rs' and --exclude '**/generated/**'."
-    );
-    println!(
-        "- Use --list-files or --dry-run before a large scan to confirm the selected Rust files."
-    );
-    println!(
-        "- Use --timeout-seconds with --out on long scans to keep an incomplete status sidecar and any completed-file partial report."
-    );
-    println!();
-    println!("Output and cancellation:");
-    println!(
-        "- --out renders to <out>.partial, then renames it to <out> only after a successful render."
-    );
-    println!(
-        "- <out>.status.json records scan scope, phase, elapsed time, discovered/scanned/remaining files, cards found, last path, completion, normal errors, Unix interruption signals, and operator next-step diagnostics."
-    );
-    println!(
-        "- On normal errors, incomplete status is kept; if a rendered partial report exists, it is left at <out>.partial."
-    );
-    println!(
-        "- On Unix SIGTERM/SIGINT, repo records phase=terminated and the signal in <out>.status.json when --out is set; after completed files it also keeps the latest partial report at <out>.partial."
-    );
-    println!("- Without --out, Unix SIGTERM/SIGINT prints an interruption diagnostic to stderr.");
-    println!();
-    print_exit_code_footer();
-    println!("Trust boundary:");
-    println!("- ReviewCards are advisory static findings: {FIRST_RUN_TRUST_BOUNDARY}");
-    println!(
-        "- unsafe-review does not execute witnesses, post comments, edit source, or enforce blocking policy by default."
-    );
+fn print_repo_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review repo: advisory unsafe contract review for a whole Rust repo
+
+Usage:
+  unsafe-review repo [--root .] [--include glob] [--exclude glob] [--list-files|--dry-run] [--progress] [--timeout-seconds N] [--respect-gitignore|--no-respect-gitignore] [--large-repo-ignores|--no-large-repo-ignores] [--max-files N] [--format human|json|markdown|pr-summary|github-summary|sarif|comment-plan|lsp|witness-plan] [--short] [--policy advisory|no-new-debt] [--out file] [--max-cards N] [--latency-out file]
+
+What repo scans today:
+- Discovers *.rs files under --root, defaulting to the current directory.
+- Discovery respects gitignore files by default and skips .git, .github, .unsafe-review*, target, node_modules, vendor, build, dist, and generated directories.
+- Discovery also skips large-repo directories (node_modules, vendor, build, dist, generated) by default; use --no-large-repo-ignores to include them.
+- Repo mode scans the selected Rust files; --base and --diff are accepted by the shared parser but do not make repo a diff-only scan.
+- Use check or first-pr when you want changed-file review from --base or --diff.
+
+Options:
+- --root <dir> chooses the repository or subdirectory to scan.
+- --include <glob> adds a root-relative Rust file include filter.
+- --exclude <glob> removes root-relative Rust files from the selection.
+- --respect-gitignore is the default; --no-respect-gitignore includes ignored Rust files.
+- --large-repo-ignores is the default; --no-large-repo-ignores disables the large-repo directory skip set.
+- --list-files prints selected Rust files and exits without analysis; --dry-run is an alias.
+- With --list-files, --format supports human, json, or markdown output.
+- --progress prints scan-status heartbeats to stderr during analysis.
+- --timeout-seconds <N> stops analysis after roughly N seconds at repo event boundaries.
+- --max-files <N> truncates the selected file list before analysis.
+- --format <name> chooses human, json, markdown, pr-summary, github-summary, sarif, comment-plan, lsp, or witness-plan output.
+- --short renders one risk-ranked line per card (highest risk first); human output only.
+- --policy advisory is the default; --policy no-new-debt exits 1 for new or worsened coverage gaps.
+- --out <file> writes the rendered report to a file instead of stdout.
+- --max-cards <N> stops after N cards are collected; it does not limit discovery.
+- --latency-out <file> writes a machine-readable phase-latency receipt (diagnostic only).
+
+Large-repo guidance:
+- Prefer scoped roots or include/exclude filters such as --include 'src/**/*.rs' and --exclude '**/generated/**'.
+- Use --list-files or --dry-run before a large scan to confirm the selected Rust files.
+- Use --timeout-seconds with --out on long scans to keep an incomplete status sidecar and any completed-file partial report.
+
+Output and cancellation:
+- --out renders to <out>.partial, then renames it to <out> only after a successful render.
+- <out>.status.json records scan scope, phase, elapsed time, discovered/scanned/remaining files, cards found, last path, completion, normal errors, Unix interruption signals, and operator next-step diagnostics.
+- On normal errors, incomplete status is kept; if a rendered partial report exists, it is left at <out>.partial.
+- On Unix SIGTERM/SIGINT, repo records phase=terminated and the signal in <out>.status.json when --out is set; after completed files it also keeps the latest partial report at <out>.partial.
+- Without --out, Unix SIGTERM/SIGINT prints an interruption diagnostic to stderr.
+
+{EXIT_CODE_FOOTER}
+Trust boundary:
+- ReviewCards are advisory static findings: {FIRST_RUN_TRUST_BOUNDARY}
+- unsafe-review does not execute witnesses, post comments, edit source, or enforce blocking policy by default.")
+    })
 }
 
-fn print_candidate_help() {
-    println!("unsafe-review candidate: import and project manual advisory candidates");
-    println!();
-    println!("Usage:");
-    println!(
-        "  unsafe-review candidate new --class <stable-byte-class> [--id R4R2-S000-TODO] [--out file]"
-    );
-    println!(
-        "  unsafe-review candidate import <manual-candidate.json> [--out .unsafe-review/candidates/<id>.json]"
-    );
-    println!("  unsafe-review candidate lint <manual-candidate.json>");
-    println!("  unsafe-review candidate list [--root .] [--format json|markdown] [--out file]");
-    println!("  unsafe-review candidate witness-plan [--root .] <candidate-id> [--out file]");
-    println!();
-    println!("What manual candidates are:");
-    println!(
-        "- Manual candidates are externally discovered advisory unsafe-review artifacts supplied by a reviewer."
-    );
-    println!(
-        "- They use schema_version `manual-candidate/v1` and preserve source `manual`, manual_candidate `true`, and analyzer_discovered `false`."
-    );
-    println!(
-        "- They can carry a title, file:line location, operation family, unsafe operation, invariant, safe caller route, evidence references, optional fix/test/do-not-touch guidance, and a trust boundary."
-    );
-    println!();
-    println!("Commands:");
-    println!(
-        "- new emits a schema-correct manual-candidate skeleton for one stable-byte class with TODO placeholder text in free-text fields; cross-field consistency (class, proof mode, fix boundary, PR aperture) is pre-filled so only authoring content remains."
-    );
-    println!(
-        "- new accepts --class with one of: stable-byte-source-getter-reentry, stable-byte-source-rab-async, stable-byte-source-sab-race, stable-byte-source-helper-dependent, stable-byte-source-pathlike-live-view, stable-byte-source-native-ffi-read."
-    );
-    println!(
-        "- import reads a manual candidate JSON file, validates it, and writes a canonical artifact."
-    );
-    println!(
-        "- lint validates a manual candidate file with the same schema and cross-field checks as import, without importing or writing anything, and also flags remaining TODO placeholder markers; it reports the first schema error plus all TODO markers."
-    );
-    println!(
-        "- lint exits 0 with `candidate lint: ok` when clean and exits 2 listing the problems otherwise."
-    );
-    println!(
-        "- list reports imported manual candidates from .unsafe-review/candidates without adding them to ReviewCard-only outputs."
-    );
-    println!(
-        "- witness-plan renders the candidate's advisory witness-plan projection by candidate ID."
-    );
-    println!();
-    println!("Authoring flow:");
-    println!(
-        "  unsafe-review candidate new --class stable-byte-source-getter-reentry > draft.json"
-    );
-    println!("  # edit draft.json and replace every TODO placeholder");
-    println!("  unsafe-review candidate lint draft.json");
-    println!(
-        "  unsafe-review candidate import draft.json --out .unsafe-review/candidates/<id>.json"
-    );
-    println!();
-    println!("After import:");
-    println!(
-        "- explain and context can load the manual candidate by ID when no analyzer ReviewCard has that ID."
-    );
-    println!(
-        "- first-pr writes a separate manual-candidates.json handoff with optional guidance fields; cards.json, SARIF, comment-plan, LSP, repair-queue, and policy-report artifacts stay ReviewCard-only."
-    );
-    println!(
-        "- receipts may audit against manual candidate IDs as external evidence for that manual target, not as imported ReviewCard witness evidence."
-    );
-    println!();
-    println!("Trust boundary:");
-    println!(
-        "- Manual candidates are not analyzer-discovered findings, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim unless a matching witness receipt says so, and not policy gating."
-    );
-    println!(
-        "- candidate new and candidate lint are authoring aids only: manual candidates remain manual/advisory with source `manual`, manual_candidate `true`, and analyzer_discovered `false`; a passing lint is not analyzer discovery, not witness execution, and not proof."
-    );
-    println!(
-        "- unsafe-review does not execute witnesses, post comments, edit source, run an agent, or enforce blocking policy by default."
-    );
+fn print_candidate_help() -> Result<(), String> {
+    write_report(|out| {
+        writeln!(out, "unsafe-review candidate: import and project manual advisory candidates
+
+Usage:
+  unsafe-review candidate new --class <stable-byte-class> [--id R4R2-S000-TODO] [--out file]
+  unsafe-review candidate import <manual-candidate.json> [--out .unsafe-review/candidates/<id>.json]
+  unsafe-review candidate lint <manual-candidate.json>
+  unsafe-review candidate list [--root .] [--format json|markdown] [--out file]
+  unsafe-review candidate witness-plan [--root .] <candidate-id> [--out file]
+
+What manual candidates are:
+- Manual candidates are externally discovered advisory unsafe-review artifacts supplied by a reviewer.
+- They use schema_version `manual-candidate/v1` and preserve source `manual`, manual_candidate `true`, and analyzer_discovered `false`.
+- They can carry a title, file:line location, operation family, unsafe operation, invariant, safe caller route, evidence references, optional fix/test/do-not-touch guidance, and a trust boundary.
+
+Commands:
+- new emits a schema-correct manual-candidate skeleton for one stable-byte class with TODO placeholder text in free-text fields; cross-field consistency (class, proof mode, fix boundary, PR aperture) is pre-filled so only authoring content remains.
+- new accepts --class with one of: stable-byte-source-getter-reentry, stable-byte-source-rab-async, stable-byte-source-sab-race, stable-byte-source-helper-dependent, stable-byte-source-pathlike-live-view, stable-byte-source-native-ffi-read.
+- import reads a manual candidate JSON file, validates it, and writes a canonical artifact.
+- lint validates a manual candidate file with the same schema and cross-field checks as import, without importing or writing anything, and also flags remaining TODO placeholder markers; it reports the first schema error plus all TODO markers.
+- lint exits 0 with `candidate lint: ok` when clean and exits 2 listing the problems otherwise.
+- list reports imported manual candidates from .unsafe-review/candidates without adding them to ReviewCard-only outputs.
+- witness-plan renders the candidate's advisory witness-plan projection by candidate ID.
+
+Authoring flow:
+  unsafe-review candidate new --class stable-byte-source-getter-reentry > draft.json
+  # edit draft.json and replace every TODO placeholder
+  unsafe-review candidate lint draft.json
+  unsafe-review candidate import draft.json --out .unsafe-review/candidates/<id>.json
+
+After import:
+- explain and context can load the manual candidate by ID when no analyzer ReviewCard has that ID.
+- first-pr writes a separate manual-candidates.json handoff with optional guidance fields; cards.json, SARIF, comment-plan, LSP, repair-queue, and policy-report artifacts stay ReviewCard-only.
+- receipts may audit against manual candidate IDs as external evidence for that manual target, not as imported ReviewCard witness evidence.
+
+Trust boundary:
+- Manual candidates are not analyzer-discovered findings, not proof of memory safety, not UB-free status, not Miri-clean status, not a site-execution claim unless a matching witness receipt says so, and not policy gating.
+- candidate new and candidate lint are authoring aids only: manual candidates remain manual/advisory with source `manual`, manual_candidate `true`, and analyzer_discovered `false`; a passing lint is not analyzer discovery, not witness execution, and not proof.
+- unsafe-review does not execute witnesses, post comments, edit source, run an agent, or enforce blocking policy by default.")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        RepoScanScopeMetadata, ensure_readable_diff, ensure_review_root, git_ref_error,
-        render_repo_scan_incomplete_status, render_repo_scan_status, repo_status_operator_json,
-        resolve_diff_path, review_root_error, shell_path_arg, writable_status, yes_no,
+        RepoScanScopeMetadata, check_unresolved_diff_scope, ensure_readable_diff,
+        ensure_review_root, git_ref_error, render_repo_scan_incomplete_status,
+        render_repo_scan_status, repo_status_operator_json, resolve_diff_path, review_root_error,
+        shell_path_arg, writable_status, yes_no,
     };
+    use std::collections::BTreeMap;
     use std::io;
     use std::path::{Path, PathBuf};
     use unsafe_review_core::{
-        DiscoveryOptions, PerFileScanStats, RepoScanPhase, RepoScanStatus, RepoStopReason,
+        AnalysisIdentity, AnalysisMode, AnalyzeOutput, DiscoveryOptions, PerFileScanStats,
+        PolicyMode, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope, api::Summary,
     };
+
+    #[test]
+    fn github_summary_accepts_the_limit_and_rejects_overflow() -> Result<(), String> {
+        let exact = "word ".repeat(unsafe_review_core::GITHUB_SUMMARY_WORD_LIMIT);
+        super::check_github_summary_size(&exact)?;
+        let err = super::check_github_summary_size(&(exact + "extra"))
+            .err()
+            .ok_or("oversized summary accepted")?;
+        assert!(err.contains("--format pr-summary"), "{err}");
+        Ok(())
+    }
 
     fn test_scan_scope() -> RepoScanScopeMetadata {
         RepoScanScopeMetadata::new(Path::new("/tmp/repo"), &DiscoveryOptions::repo_defaults())
@@ -3971,6 +4456,83 @@ mod tests {
     #[test]
     fn ensure_review_root_accepts_a_directory() -> Result<(), String> {
         ensure_review_root(Path::new("."))
+    }
+
+    fn diff_scope_output(
+        changed_rust: usize,
+        resolved: &[&str],
+        unresolved: &[&str],
+    ) -> AnalyzeOutput {
+        diff_scope_output_with_rejected(changed_rust, resolved, unresolved, &[])
+    }
+
+    fn diff_scope_output_with_rejected(
+        changed_rust: usize,
+        resolved: &[&str],
+        unresolved: &[&str],
+        rejected: &[&str],
+    ) -> AnalyzeOutput {
+        AnalyzeOutput {
+            analysis_identity: AnalysisIdentity::new("diff"),
+            schema_version: "0.1".to_string(),
+            tool: "unsafe-review".to_string(),
+            root: PathBuf::from("/tmp/foreign-repo"),
+            scope: Scope::Diff,
+            mode: AnalysisMode::Draft,
+            policy: PolicyMode::Advisory,
+            summary: Summary {
+                changed_rust_files: changed_rust,
+                ..Default::default()
+            },
+            cards: Vec::new(),
+            diff_scoped_files: resolved.iter().map(PathBuf::from).collect(),
+            unresolved_diff_files: unresolved.iter().map(PathBuf::from).collect(),
+            rejected_diff_files: rejected.iter().map(PathBuf::from).collect(),
+            coverage_snapshot: BTreeMap::new(),
+            local_source: None,
+        }
+    }
+
+    #[test]
+    fn unresolved_scope_is_clean_when_everything_resolves() -> Result<(), String> {
+        let output = diff_scope_output(2, &["src/a.rs", "src/b.rs"], &[]);
+        assert_eq!(check_unresolved_diff_scope(&output)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_scope_fails_closed_when_nothing_resolves() {
+        let output = diff_scope_output(2, &[], &["src/a.rs", "src/b.rs"]);
+        let err = check_unresolved_diff_scope(&output)
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--root /tmp/foreign-repo"), "{err}");
+        assert!(err.contains("refusing to emit an empty review"), "{err}");
+        assert!(err.contains("src/a.rs"), "{err}");
+        assert!(err.contains("PR head checkout"), "{err}");
+    }
+
+    #[test]
+    fn unresolved_scope_warns_but_proceeds_on_partial_resolution() -> Result<(), String> {
+        let output = diff_scope_output(3, &["src/a.rs", "src/b.rs"], &["src/c.rs"]);
+        let warning = check_unresolved_diff_scope(&output)?
+            .ok_or_else(|| "partial scope must warn".to_string())?;
+        assert!(warning.contains("1/3"), "{warning}");
+        assert!(warning.contains("src/c.rs"), "{warning}");
+        assert!(warning.contains("were not scanned"), "{warning}");
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_scope_keeps_hostile_exit_zero_with_a_warning() -> Result<(), String> {
+        // Traversal-only scope: nothing innocent is missing, so the #1883
+        // exit-0 contract holds, but the refusal must still be loud.
+        let output = diff_scope_output_with_rejected(1, &[], &[], &["../../../../etc/passwd.rs"]);
+        let warning = check_unresolved_diff_scope(&output)?
+            .ok_or_else(|| "hostile refusal must warn".to_string())?;
+        assert!(warning.contains("refused hostile"), "{warning}");
+        assert!(warning.contains("passwd.rs"), "{warning}");
+        Ok(())
     }
 
     #[test]

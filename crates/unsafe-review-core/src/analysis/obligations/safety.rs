@@ -66,6 +66,10 @@ pub(crate) fn obligations_for(family: &OperationFamily) -> Vec<SafetyObligation>
             "global-state",
             "all access is synchronized and does not violate aliasing rules",
         )),
+        OperationFamily::UnionFieldRead => single(SafetyObligation::new(
+            "valid-variant",
+            "union storage is initialized and contains a valid value for the accessed field type",
+        )),
         OperationFamily::InlineAsm => single(SafetyObligation::new(
             "asm",
             "inline assembly obeys register, memory, and target invariants",
@@ -253,4 +257,17 @@ fn ffi_obligations() -> Vec<SafetyObligation> {
             "ownership, lifetime, and nullability contract is explicit",
         ),
     ]
+}
+
+/// Site-conditional FFI obligation: when the call binds its return value to
+/// a named local, the caller takes responsibility for validating it. Ignored
+/// (`unsafe { call() };`), discarded (`let _ =`), and nested values carry no
+/// such obligation: silence over noise for ambiguous flow.
+pub(crate) fn ffi_return_value_obligation(bound_name: Option<&str>) -> Option<SafetyObligation> {
+    bound_name.map(|_| {
+        SafetyObligation::new(
+            "return-value",
+            "foreign call return value is checked before use",
+        )
+    })
 }

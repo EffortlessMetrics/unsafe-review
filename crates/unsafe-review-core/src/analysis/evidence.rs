@@ -1,4 +1,5 @@
 mod alignment_discharge;
+mod asm_discharge;
 mod assignment_syntax;
 mod boolean_condition;
 mod bounds_discharge;
@@ -12,6 +13,14 @@ mod contract_text;
 mod control_flow;
 mod copy_range;
 mod evidence_state;
+// Call-to-parameter mapping preserved for the #2306 callee-contract model:
+// no obligation synthesizer may use it until an explicit supported
+// requirement source exists (#2315).
+#[allow(
+    dead_code,
+    reason = "mapping helpers preserved for #2306; no synthesizer may use them per #2315"
+)]
+pub(crate) mod ffi_argument;
 mod freshness;
 mod generic_bounds;
 mod get_unchecked;
@@ -31,9 +40,11 @@ mod raw_pointer_alignment;
 mod raw_pointer_bounds;
 mod reach_scan;
 mod receiver_path;
+mod return_value_discharge;
 mod set_len;
 mod site_context;
 mod source_value;
+mod state_bit_predicate;
 mod target_feature_discharge;
 mod transmute;
 mod u8_bool_value;
@@ -50,6 +61,8 @@ mod write_bytes;
 mod zeroed;
 
 use self::alignment_discharge::alignment_discharge_state;
+use self::asm_discharge::asm_discharge_state;
+pub(crate) use self::asm_discharge::{ASM_NOMEM_CONTRADICTION, ASM_READONLY_CONTRADICTION};
 pub(crate) use self::assignment_syntax::{
     contains_assignment_to_target, contains_simple_assignment_to,
 };
@@ -89,19 +102,22 @@ use self::identifier_syntax::{is_simple_identifier, let_binding_name};
 use self::initialized_discharge::initialized_discharge_state;
 use self::layout_discharge::layout_discharge_state;
 use self::marker_scan::{any_marker_occurrence, any_marker_tail};
-use self::operation_scope::code_before_operation;
+use self::operation_scope::{code_before_site_operation, site_snippet_anchor};
 use self::option_state::{ends_with_some_pattern, is_some_binding, match_some_branch_after_marker};
 use self::ownership_discharge::ownership_discharge_state;
 use self::pointer_arithmetic::has_pointer_arithmetic_bounds_guard;
-use self::pointer_live_discharge::pointer_live_discharge_state;
+use self::pointer_live_discharge::{nullability_discharge_state, pointer_live_discharge_state};
 use self::raw_pointer_bounds::{
     has_raw_pointer_read_bounds_evidence, has_raw_pointer_write_bounds_evidence,
 };
-pub(crate) use self::reach_scan::reach_evidence;
+pub(crate) use self::reach_scan::ReachSources;
+#[cfg(test)]
+use self::reach_scan::reach_evidence;
 use self::receiver_path::{
     contains_receiver_fragment, contains_receiver_path, is_receiver_path_char,
     receiver_before_marker,
 };
+use self::return_value_discharge::return_value_discharge_state;
 use self::site_context::{code_context, code_context_through_site};
 use self::source_value::source_value_identifier;
 use self::target_feature_discharge::target_feature_discharge_state;
@@ -151,21 +167,26 @@ fn discharge_state_for(
     }
     match key {
         "alignment" => alignment_discharge_state(site, lower),
+        "asm" => asm_discharge_state(site),
         "bounds" | "valid-range" => bounds_discharge_state(site, lower),
         "capacity" => capacity_discharge_state(site, lower),
         "initialized" => initialized_discharge_state(site, lower),
-        "non-null" | "pointer-live" => pointer_live_discharge_state(site, lower),
+        "non-null" => nullability_discharge_state(site, lower),
+        "pointer-live" => pointer_live_discharge_state(site, lower),
         "ownership" => ownership_discharge_state(family, &site.operation.expression, lower),
         "callee-contract" => {
-            callee_contract_discharge_state(family, &site.operation.expression, lower)
+            callee_contract_discharge_state(site, family, &site.operation.expression, lower)
         }
         "valid-value" => valid_value_discharge_state(site, lower),
         "layout" => layout_discharge_state(site, lower),
         "unreachable" => unreachable_discharge_state(family, lower),
+        "return-value" => return_value_discharge_state(site),
         "target-feature" => target_feature_discharge_state(family, contract),
-        "utf8" => utf8_discharge_state(family, lower),
+        "utf8" => utf8_discharge_state(site, family, lower),
         "valid-zero" => valid_zero_discharge_state(family, lower),
-        _ => EvidenceState::missing("No obligation-specific guard code was detected"),
+        _ => EvidenceState::missing(format!(
+            "No obligation-specific guard code was detected for the `{key}` obligation (no guard pattern is recognized for this obligation)"
+        )),
     }
 }
 
@@ -173,7 +194,7 @@ fn discharge_state_for(
 mod tests {
     use super::*;
     use crate::domain::{
-        OperationFamily, SourceLocation, UnsafeOperation, UnsafeSite, UnsafeSiteKind,
+        OperationFamily, SourceLocation, SourceRole, UnsafeOperation, UnsafeSite, UnsafeSiteKind,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -199,6 +220,7 @@ mod tests {
         context_after: Vec<&str>,
     ) -> ScannedSite {
         ScannedSite {
+            selection: crate::analysis::scanner::SiteSelection::Review,
             site: UnsafeSite {
                 location: SourceLocation::new(PathBuf::from("src/lib.rs"), 1, 1),
                 kind: UnsafeSiteKind::Operation,
@@ -207,14 +229,348 @@ mod tests {
                 public_api_surface: false,
                 changed: true,
                 snippet: snippet.to_string(),
+                role: SourceRole::Unknown,
             },
             operation: UnsafeOperation {
                 family,
                 expression: snippet.to_string(),
+                bound_name: None,
             },
             context_before: context_before.into_iter().map(str::to_string).collect(),
             context_after: context_after.into_iter().map(str::to_string).collect(),
+            callee_target_feature: None,
         }
+    }
+
+    fn target_feature_call_site(
+        context_before: Vec<&str>,
+        context_after: Vec<&str>,
+        callee_target_feature: Option<(&str, &str)>,
+    ) -> ScannedSite {
+        let mut site = site_with_family(
+            OperationFamily::UnsafeFnCall,
+            context_before,
+            "unsafe { sum_avx2(data) }",
+            context_after,
+        );
+        site.callee_target_feature =
+            callee_target_feature.map(|(name, feature)| (name.to_string(), feature.to_string()));
+        site
+    }
+
+    fn callee_contract_present(site: &ScannedSite) -> Result<bool, String> {
+        let obligations = vec![SafetyObligation::new(
+            "callee-contract",
+            "callee safety preconditions are satisfied",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        discharge_present(
+            &obligation_evidence(site, &obligations, &contract, &reach),
+            "callee-contract",
+        )
+    }
+
+    fn callee_contract_summary(site: &ScannedSite) -> Result<String, String> {
+        let obligations = vec![SafetyObligation::new(
+            "callee-contract",
+            "callee safety preconditions are satisfied",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        obligation_evidence(site, &obligations, &contract, &reach)
+            .into_iter()
+            .find_map(|item| {
+                (item.obligation.key == "callee-contract").then_some(item.discharge.summary)
+            })
+            .ok_or_else(|| "missing `callee-contract` obligation evidence".to_string())
+    }
+
+    #[test]
+    fn target_feature_positive_branch_discharges() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if std::is_x86_feature_detected!(\"avx2\") {"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if !callee_contract_present(&site)? {
+            return Err("positive branch guard should discharge".to_string());
+        }
+        let summary = callee_contract_summary(&site)?;
+        if summary
+            != "Target-feature detection guard (`is_x86_feature_detected!`) was detected for the callee"
+        {
+            return Err(format!("unexpected discharge summary: {summary}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_early_return_discharges() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if !std::is_x86_feature_detected!(\"avx2\") { return 0; }"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if !callee_contract_present(&site)? {
+            return Err("early-return guard should discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_assert_discharges() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["assert!(std::is_x86_feature_detected!(\"avx2\"));"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if !callee_contract_present(&site)? {
+            return Err("assert guard should discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_wrong_feature_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if std::is_x86_feature_detected!(\"sse2\") {"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("wrong-feature guard must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_detection_after_call_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec![],
+            vec!["assert!(std::is_x86_feature_detected!(\"avx2\"));"],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("detection after the call must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_bare_let_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["let has_avx2 = std::is_x86_feature_detected!(\"avx2\");"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("bare let-bound detection must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_assert_in_closed_branch_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec![
+                "if data.is_empty() {",
+                "assert!(std::is_x86_feature_detected!(\"avx2\"));",
+                "}",
+            ],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("assert inside a closed sibling branch must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_closure_return_is_not_early_return() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec![
+                "if !std::is_x86_feature_detected!(\"avx2\") {",
+                "let _f = || { return; };",
+                "}",
+            ],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("closure-local return must not count as an early return".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_case_mismatched_feature_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if std::is_x86_feature_detected!(\"AVX2\") {"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err("case-mismatched feature string must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_earlier_guarded_call_does_not_discharge_own_call() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if std::is_x86_feature_detected!(\"avx2\") { let x = sum_avx2(data); }"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&site)? {
+            return Err(
+                "an earlier guarded call must not discharge the site's own call".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_comment_or_string_guard_does_not_discharge() -> Result<(), String> {
+        let comment_site = target_feature_call_site(
+            vec!["/* if std::is_x86_feature_detected!(\"avx2\") { */"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&comment_site)? {
+            return Err("block-comment guard text must not discharge".to_string());
+        }
+        let string_site = target_feature_call_site(
+            vec!["let s = \"assert!(std::is_x86_feature_detected!(\\\"avx2\\\"));\";"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&string_site)? {
+            return Err("string-literal guard text must not discharge".to_string());
+        }
+        let raw_site = target_feature_call_site(
+            vec!["let s = r#\"assert!(std::is_x86_feature_detected!(\\\"avx2\\\"));\"#;"],
+            vec![],
+            Some(("sum_avx2", "avx2")),
+        );
+        if callee_contract_present(&raw_site)? {
+            return Err("raw-string guard text must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_named_value_early_return_discharges() -> Result<(), String> {
+        for body in ["return None;", "return Err(());", "return false;"] {
+            let guard = format!("if !std::is_x86_feature_detected!(\"avx2\") {{ {body} }}");
+            let site =
+                target_feature_call_site(vec![guard.as_str()], vec![], Some(("sum_avx2", "avx2")));
+            if !callee_contract_present(&site)? {
+                return Err(format!(
+                    "named-value early return `{body}` should discharge"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_return_like_identifiers_do_not_discharge() -> Result<(), String> {
+        for body in [
+            "returned += 1;",
+            "return_code = 1;",
+            "returnValue = 1;",
+            "if cond { return 0; }",
+        ] {
+            let guard = format!("if !std::is_x86_feature_detected!(\"avx2\") {{ {body} }}");
+            let site =
+                target_feature_call_site(vec![guard.as_str()], vec![], Some(("sum_avx2", "avx2")));
+            if callee_contract_present(&site)? {
+                return Err(format!(
+                    "guard body `{body}` must not count as an unconditional return"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_unannotated_callee_does_not_discharge() -> Result<(), String> {
+        let site = target_feature_call_site(
+            vec!["if std::is_x86_feature_detected!(\"avx2\") {"],
+            vec![],
+            None,
+        );
+        if callee_contract_present(&site)? {
+            return Err("unannotated callee must not discharge".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_attribute_card_unchanged() -> Result<(), String> {
+        let obligations = vec![SafetyObligation::new(
+            "target-feature",
+            "callers only execute this path on supported hardware",
+        )];
+        let contract =
+            ContractEvidence::present_documentation("Nearby `# Safety` documentation was detected");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        let site = site_with_family(
+            OperationFamily::TargetFeature,
+            vec![],
+            "#[target_feature(enable = \"avx2\")]",
+            vec![],
+        );
+        let evidence = obligation_evidence(&site, &obligations, &contract, &reach);
+        let item = evidence
+            .first()
+            .ok_or_else(|| "missing target-feature evidence".to_string())?;
+        if !item.discharge.present
+            || item.discharge.summary
+                != "Documented target-feature declaration is a caller-contract site; local guard evidence is not expected at the attribute"
+        {
+            return Err(format!(
+                "target_feature card discharge changed: {}",
+                item.discharge.summary
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_feature_safety_comment_does_not_discharge() -> Result<(), String> {
+        let obligations = vec![SafetyObligation::new(
+            "target-feature",
+            "callers only execute this path on supported hardware",
+        )];
+        let contract = ContractEvidence::present("Nearby `SAFETY:` comment was detected");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        let site = site_with_family(
+            OperationFamily::TargetFeature,
+            vec![],
+            "#[target_feature(enable = \"avx2\")]",
+            vec![],
+        );
+        let evidence = obligation_evidence(&site, &obligations, &contract, &reach);
+        if discharge_present(&evidence, "target-feature")? {
+            return Err("plain SAFETY comment must not discharge target-feature".to_string());
+        }
+        Ok(())
     }
 
     fn discharge_present(evidence: &[ObligationEvidence], key: &str) -> Result<bool, String> {
@@ -287,6 +643,149 @@ mod tests {
                 .discharge
                 .present
         );
+    }
+
+    fn asm_discharge_summary(snippet: &str, context_after: Vec<&str>) -> String {
+        let obligations = vec![SafetyObligation::new(
+            "asm",
+            "inline assembly obeys register, memory, and target invariants",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        let site = site_with_family(OperationFamily::InlineAsm, vec![], snippet, context_after);
+        obligation_evidence(&site, &obligations, &contract, &reach)[0]
+            .discharge
+            .summary
+            .clone()
+    }
+
+    #[test]
+    fn asm_nomem_contradiction_is_named_in_discharge() {
+        let summary = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"mov [{}], {}\", in(reg) p, in(reg) 7, options(nomem, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            summary,
+            "asm template addresses memory while options declare nomem"
+        );
+    }
+
+    #[test]
+    fn asm_nomem_contradiction_spans_context_lines() {
+        let summary = asm_discharge_summary(
+            "core::arch::asm!(",
+            vec![
+                "\"mov [{}], {}\",",
+                "in(reg) p, in(reg) 7,",
+                "options(nomem, nostack)",
+                ")",
+            ],
+        );
+        assert_eq!(
+            summary,
+            "asm template addresses memory while options declare nomem"
+        );
+    }
+
+    #[test]
+    fn asm_readonly_contradiction_is_named_in_discharge() {
+        let summary = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"mov [{}], {}\", in(reg) p, in(reg) 7, options(readonly, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            summary,
+            "asm template writes memory through its destination operand while options declare readonly"
+        );
+    }
+
+    #[test]
+    fn asm_multi_template_contradictions_are_named() {
+        let nomem = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"nop\", \"mov [{}], {}\", in(reg) p, in(reg) 7, options(nomem, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            nomem,
+            "asm template addresses memory while options declare nomem"
+        );
+        let readonly = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"nop\", \"mov [{}], {}\", in(reg) p, in(reg) 7, options(readonly, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            readonly,
+            "asm template writes memory through its destination operand while options declare readonly"
+        );
+    }
+
+    #[test]
+    fn asm_escaped_newline_templates_are_split() {
+        // Escaped separators stay two characters in the scanned literal.
+        let nomem = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"nop\\n\\tmov [{}], {}\", in(reg) p, in(reg) 7, options(nomem, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            nomem,
+            "asm template addresses memory while options declare nomem"
+        );
+        let readonly = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"nop\\n\\tmov [{}], {}\", in(reg) p, in(reg) 7, options(readonly, nostack)) }",
+            vec![],
+        );
+        assert_eq!(
+            readonly,
+            "asm template writes memory through its destination operand while options declare readonly"
+        );
+        for snippet in [
+            "unsafe { core::arch::asm!(\"mov {}, {}\\n\\tlea {}, [{} + 4]\", out(reg) v, in(reg) 7, out(reg) a, in(reg) p, options(nomem, nostack)) }",
+            "unsafe { core::arch::asm!(\"cmp dword ptr [{}], 0\\n\\tnop\", in(reg) p, options(readonly, nostack)) }",
+        ] {
+            assert_eq!(
+                asm_discharge_summary(snippet, vec![]),
+                "No obligation-specific guard code was detected",
+                "{snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn asm_adjacent_call_options_do_not_leak() {
+        let summary = asm_discharge_summary(
+            "unsafe { core::arch::asm!(\"mov [{}], {}\", in(reg) p, in(reg) 7) }",
+            vec!["unsafe { core::arch::asm!(\"nop\", options(nomem, nostack)) }"],
+        );
+        assert_eq!(summary, "No obligation-specific guard code was detected");
+    }
+
+    #[test]
+    fn asm_sound_options_keep_generic_missing() {
+        for snippet in [
+            // Pure nomem: no memory operand anywhere.
+            "unsafe { core::arch::asm!(\"nop\", options(nomem, nostack)) }",
+            // Readonly memory read: bracket is the source operand.
+            "unsafe { core::arch::asm!(\"mov {}, [{}]\", out(reg) v, in(reg) p, options(readonly, nostack)) }",
+            // Output-operand write declares its write through the operand, not the template.
+            "unsafe { core::arch::asm!(\"mov {}, 7\", out(reg) v, options(nomem, nostack)) }",
+            // No options at all stays silent about contradictions.
+            "unsafe { core::arch::asm!(\"mov [{}], {}\", in(reg) p, in(reg) 7) }",
+            // lea computes an address without accessing memory.
+            "unsafe { core::arch::asm!(\"lea {}, [{} + 4]\", out(reg) v, in(reg) p, options(nomem, nostack)) }",
+            // cmp/test read their first operand; readonly permits reads.
+            "unsafe { core::arch::asm!(\"cmp dword ptr [{}], 0\", in(reg) p, options(readonly, nostack)) }",
+            "unsafe { core::arch::asm!(\"test dword ptr [{}], 1\", in(reg) p, options(readonly, nostack)) }",
+        ] {
+            assert_eq!(
+                asm_discharge_summary(snippet, vec![]),
+                "No obligation-specific guard code was detected",
+                "snippet: {snippet}"
+            );
+        }
     }
 
     #[test]
@@ -1049,7 +1548,9 @@ mod tests {
         let with_contract = obligation_evidence(
             &site,
             &obligations,
-            &ContractEvidence::present("contract"),
+            &ContractEvidence::present_documentation(
+                "Nearby `# Safety` documentation was detected",
+            ),
             &reach,
         );
         let without_contract =
@@ -1101,6 +1602,198 @@ mod tests {
         assert!(write_evidence[0].discharge.present);
         assert!(new_evidence[0].discharge.present);
         assert!(typed_new_evidence[0].discharge.present);
+    }
+
+    #[test]
+    fn maybeuninit_array_assume_init_accepts_fully_initialized_array_binding() {
+        let obligations = vec![SafetyObligation::new(
+            "initialized",
+            "all fields/elements are initialized and valid before `assume_init`",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // Assoc form names the slot as its first argument, not a dot
+        // receiver; an array binding of `MaybeUninit::new` elements
+        // initializes every element, so it discharges like the method form.
+        let array_new = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec!["let buf: [MaybeUninit<u32>; 4] = [MaybeUninit::new(0); 4];"],
+            "unsafe { MaybeUninit::array_assume_init(buf) }",
+            vec![],
+        );
+        let ev = obligation_evidence(&array_new, &obligations, &contract, &reach);
+        assert!(ev[0].discharge.present);
+        // Same shape with the enclosing function signature in context, as
+        // the scanner emits it.
+        let array_new_in_fn = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "pub fn array_new_init() -> [u32; 4] {",
+                "let buf: [MaybeUninit<u32>; 4] = [MaybeUninit::new(0); 4];",
+            ],
+            "unsafe { MaybeUninit::array_assume_init(buf) }",
+            vec!["}"],
+        );
+        let ev_fn = obligation_evidence(&array_new_in_fn, &obligations, &contract, &reach);
+        assert!(ev_fn[0].discharge.present);
+    }
+
+    #[test]
+    fn maybeuninit_drop_accepts_dominating_state_bit_guard() {
+        let obligations = vec![SafetyObligation::new(
+            "initialized",
+            "all fields/elements are initialized and valid before `assume_init`",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // Crossbeam shape: the drop runs only when the slot state records a
+        // prior write. The summary must name the predicate, not generic
+        // guard code.
+        let guarded = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let slot = (*block).slots.get_unchecked_mut(offset);",
+                "if *slot.state.get_mut() & WRITE != 0 {",
+            ],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec!["}"],
+        );
+
+        let evidence = obligation_evidence(&guarded, &obligations, &contract, &reach);
+        assert!(evidence[0].discharge.present);
+        let summary = &evidence[0].discharge.summary;
+        assert!(
+            summary.contains("write"),
+            "summary names the bit: {summary}"
+        );
+    }
+
+    #[test]
+    fn maybeuninit_drop_rejects_ungoverning_state_bit_shapes() {
+        let obligations = vec![SafetyObligation::new(
+            "initialized",
+            "all fields/elements are initialized and valid before `assume_init`",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // Bit test after the operation cannot guard it.
+        let guarded_after = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec!["let slot = (*block).slots.get_unchecked_mut(offset);"],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec!["if *slot.state.get_mut() & WRITE != 0 {", "}"],
+        );
+        // The tested state must belong to the dropped slot.
+        let other_state = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let slot = (*block).slots.get_unchecked_mut(offset);",
+                "if *other.state.get_mut() & WRITE != 0 {",
+            ],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec!["}"],
+        );
+        // `== 0` puts the operation in the bit-unset arm.
+        let wrong_arm = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let slot = (*block).slots.get_unchecked_mut(offset);",
+                "if *slot.state.get_mut() & WRITE == 0 {",
+            ],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec!["}"],
+        );
+        // A closed sibling branch does not dominate the operation.
+        let sibling_branch = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let slot = (*block).slots.get_unchecked_mut(offset);",
+                "if *slot.state.get_mut() & WRITE != 0 {",
+                "}",
+            ],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec![],
+        );
+        // Rebinding the slot between guard and operation voids the guard.
+        let rebound = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let mut slot = (*block).slots.get_unchecked_mut(offset);",
+                "if *slot.state.get_mut() & WRITE != 0 {",
+                "slot = (*block).slots.get_unchecked_mut(other);",
+            ],
+            "unsafe { (*slot.msg.get()).assume_init_drop() }",
+            vec!["}"],
+        );
+
+        for site in [
+            &guarded_after,
+            &other_state,
+            &wrong_arm,
+            &sibling_branch,
+            &rebound,
+        ] {
+            let evidence = obligation_evidence(site, &obligations, &contract, &reach);
+            assert!(!evidence[0].discharge.present);
+        }
+    }
+
+    #[test]
+    fn maybeuninit_array_assume_init_rejects_partial_and_stale_coverage() {
+        let obligations = vec![SafetyObligation::new(
+            "initialized",
+            "all fields/elements are initialized and valid before `assume_init`",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // Loop element writes cannot prove totality textually: a loop over
+        // half the slots must not discharge, even though the write marker
+        // names the same slot.
+        let half_loop = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let mut buf: [MaybeUninit<u32>; 4] = MaybeUninit::uninit_array();",
+                "for i in 0..2 {",
+                "    buf[i].write(i as u32);",
+                "}",
+            ],
+            "unsafe { MaybeUninit::array_assume_init(buf) }",
+            vec![],
+        );
+        // Rebinding the slot after the initializing binding discards it.
+        let stale_binding = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec![
+                "let mut buf: [MaybeUninit<u32>; 4] = [MaybeUninit::new(0); 4];",
+                "buf = MaybeUninit::uninit_array();",
+            ],
+            "unsafe { MaybeUninit::array_assume_init(buf) }",
+            vec![],
+        );
+        // No initialization evidence at all.
+        let bare_passthrough = site_with_family(
+            OperationFamily::MaybeUninitAssumeInit,
+            vec!["let buf: [MaybeUninit<u32>; 4] = MaybeUninit::uninit_array();"],
+            "unsafe { MaybeUninit::array_assume_init(buf) }",
+            vec![],
+        );
+
+        for site in [&half_loop, &stale_binding, &bare_passthrough] {
+            let ev = obligation_evidence(site, &obligations, &contract, &reach);
+            assert!(!ev[0].discharge.present);
+        }
     }
 
     #[test]
@@ -1260,6 +1953,33 @@ mod tests {
         assert_eq!(
             raw_read_evidence[0].discharge.summary,
             "No obligation-specific guard code was detected"
+        );
+    }
+
+    #[test]
+    fn unhandled_obligation_key_names_itself_in_discharge_summary() {
+        let obligations = vec![SafetyObligation::new(
+            "unhandled-obligation",
+            "inline assembly operands and clobbers are valid",
+        )];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        let site = site_with_family(
+            OperationFamily::RawPointerRead,
+            vec!["pub unsafe fn run(ptr: *const u8) -> u8 {"],
+            "ptr.read()",
+            vec![],
+        );
+
+        let evidence = obligation_evidence(&site, &obligations, &contract, &reach);
+
+        assert!(!evidence[0].discharge.present);
+        assert_eq!(
+            evidence[0].discharge.summary,
+            "No obligation-specific guard code was detected for the `unhandled-obligation` obligation (no guard pattern is recognized for this obligation)"
         );
     }
 
@@ -4463,6 +5183,113 @@ mod tests {
         assert!(if_let_ok_evidence[0].discharge.present);
         assert!(let_else_ok_evidence[0].discharge.present);
         assert!(match_ok_evidence[0].discharge.present);
+    }
+
+    #[test]
+    fn from_utf8_plain_assert_is_ok_discharges_utf8_obligation() {
+        let obligations = vec![SafetyObligation::new("utf8", "bytes are valid UTF-8")];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // A failing plain assert aborts before the unchecked conversion, so
+        // it validates the buffer exactly like the branch shapes.
+        let bare_assert = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec!["assert!(core::str::from_utf8(bytes).is_ok());"],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+        let message_assert = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec!["assert!(core::str::from_utf8(bytes).is_ok(), \"header must be utf8\");"],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+
+        for site in [&bare_assert, &message_assert] {
+            let evidence = obligation_evidence(site, &obligations, &contract, &reach);
+            assert!(evidence[0].discharge.present);
+        }
+    }
+
+    #[test]
+    fn from_utf8_assert_rejects_debug_wrong_buffer_stale_and_aliased() {
+        let obligations = vec![SafetyObligation::new("utf8", "bytes are valid UTF-8")];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // debug_assert! is compiled out in release: no runtime validation.
+        let debug_assert = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec!["debug_assert!(core::str::from_utf8(bytes).is_ok());"],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+        // The assert must name the converted buffer.
+        let wrong_buffer = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec!["assert!(core::str::from_utf8(other).is_ok());"],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+        // Reassigning the buffer after the assert voids the validation.
+        let reassigned = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec![
+                "assert!(core::str::from_utf8(bytes).is_ok());",
+                "bytes = refill();",
+            ],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+        // An aliased boolean carries no inline validation text: crediting it
+        // would require dataflow the analyzer does not have.
+        let aliased = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec![
+                "let ok = core::str::from_utf8(bytes).is_ok();",
+                "assert!(ok);",
+            ],
+            "unsafe { core::str::from_utf8_unchecked(bytes) }",
+            vec![],
+        );
+
+        for site in [&debug_assert, &wrong_buffer, &reassigned, &aliased] {
+            let evidence = obligation_evidence(site, &obligations, &contract, &reach);
+            assert!(!evidence[0].discharge.present);
+        }
+    }
+
+    #[test]
+    fn from_utf8_unchecked_anchors_on_own_call_not_first_duplicate() {
+        let obligations = vec![SafetyObligation::new("utf8", "bytes are valid UTF-8")];
+        let contract = ContractEvidence::present("contract");
+        let reach = ReachEvidence {
+            state: "owner_reached".to_string(),
+            summary: "reached".to_string(),
+        };
+        // An earlier guarded site sharing the window must not donate its
+        // buffer argument to a later unguarded site: the later call converts
+        // a different buffer with no validation of its own.
+        let later_unguarded = site_with_family(
+            OperationFamily::StrFromUtf8Unchecked,
+            vec![
+                "fn one() {",
+                "assert!(core::str::from_utf8(bytes).is_ok());",
+                "unsafe { core::str::from_utf8_unchecked(bytes) }",
+                "}",
+                "fn two() {",
+            ],
+            "unsafe { core::str::from_utf8_unchecked(other) }",
+            vec!["}"],
+        );
+
+        let evidence = obligation_evidence(&later_unguarded, &obligations, &contract, &reach);
+        assert!(!evidence[0].discharge.present);
     }
 
     #[test]

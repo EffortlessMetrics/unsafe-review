@@ -1,6 +1,6 @@
 # First-use guide
 
-This guide is for a maintainer trying the public `v0.4.0` `unsafe-review` CLI
+This guide is for a maintainer trying the public `v0.5.0` `unsafe-review` CLI
 for the first time. Swarm main may contain newer unpublished candidate work;
 run `unsafe-review --version` and keep any local candidate checkout separate
 from the published install path.
@@ -13,13 +13,14 @@ blocking policy by default.
 ## Install
 
 ```bash
-cargo install unsafe-review --version 0.4.0 --locked
+cargo install unsafe-review --version 0.5.0 --locked
 unsafe-review --help
 ```
 
-The command above installs the public 0.4.0 release from crates.io. It does not
-install the unfrozen Swarm main candidate. A `v0.4.0` GitHub Release exists on
-the source repository; no `v1` or marketplace publication is implied.
+The command above installs the public 0.5.0 release from crates.io. It does not
+install the unfrozen Swarm main candidate. A `v0.5.0` GitHub Release published
+2026-09-17T05:57:40Z exists on the source repository; no `v1` or marketplace
+publication is implied.
 
 If `init` is unknown, check which executable your shell selected before
 retrying. Entering a source checkout does not change PATH.
@@ -45,7 +46,7 @@ is for development.
 
 ## Preview Repository Adoption
 
-Top-level `init` ships in the public `v0.4.0` install above: run
+Top-level `init` ships since 0.4.0, carried in the public `v0.5.0` install above: run
 `unsafe-review init` (preview-only by default) or continue to
 [Get A First Card](#get-a-first-card).
 
@@ -67,7 +68,7 @@ optional badge snippet, the canonical ub-review gate-manifest pointer, and the
 exact `doctor` and `pr` commands. `--out` writes only
 `unsafe-review-init.json` to the explicitly selected proposal directory.
 
-In this source checkout, generated commands retain the resolved absolute
+In the development checkout, generated commands retain the resolved absolute
 repository root, detected PR base, and root-local output destinations when
 copied into another directory. Check the installed version separately before
 relying on this handoff correction.
@@ -192,6 +193,13 @@ explicit base:
 unsafe-review pr --root /path/to/repo --base origin/main
 ```
 
+The default bundle path is relative to your current directory. Use
+`--out-dir /path/to/repo/target/unsafe-review` to save it in the reviewed
+checkout. Run `explain` and `context` commands without `--root` in the checkout
+or add `--root /path/to/repo` when working elsewhere. If a command already
+includes a relative `--root`, run it from the directory where you generated
+the bundle or replace the path with an absolute one.
+
 For a public GitHub PR that is not checked out as the current branch, capture the
 base branch name and exact base/head SHAs, fetch the base branch and PR ref,
 check out the head, and ask `unsafe-review` to validate that the checkout
@@ -295,10 +303,12 @@ artifact only; `unsafe-review` does not post comments by default.
 
 ## Inspect One Card
 
-`pr` prints a top-card hypothesis, build/run-this-first cue, minimal
-repro cue, `Explain top card`, and `Agent packet` commands for the
-highest-priority card. The cue is a confirmation recipe only; unsafe-review did
-not run it or observe runtime behavior.
+`pr` gives a compact summary of the top action and commands to explain the
+card or copy its agent packet. For the hypothesis and minimal reproduction
+steps, open `pr-summary.md` or use `first-pr` for the detailed terminal report.
+Check that a suggested test filter selects the intended test before using it.
+A successful command can match zero tests.
+
 Run the `explain` command to see why the card exists, what evidence is missing,
 what would resolve it, what would not resolve it, which witness route fits, and
 what unsafe-review is not claiming:
@@ -307,7 +317,7 @@ what unsafe-review is not claiming:
 unsafe-review explain <card-id>
 ```
 
-The `pr` bundle also writes `receipt-audit.md`, and the terminal handoff prints
+The `pr` bundle also writes `receipt-audit.md`, and `first-pr` prints
 the matching `unsafe-review receipt audit` command for checking saved witness
 receipt metadata against the current PR cards. That audit does not run Miri,
 cargo-careful, sanitizers, Loom, Shuttle, Kani, or Crux.
@@ -322,12 +332,6 @@ unsafe-review context <card-id> --json
 You can also copy any other card id from JSON, human output, or the PR summary
 and pass it to `explain`. For fixture-backed examples of common card families,
 see [Explain examples](explanation/explain-examples.md).
-
-Generate a bounded repair packet for an LLM or agent:
-
-```bash
-unsafe-review context <card-id> --json
-```
 
 The packet is copy-only. It includes missing evidence, allowed repairs,
 do-not-do rules, verify commands, stop conditions, and the trust boundary. It

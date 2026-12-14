@@ -1,39 +1,43 @@
+mod absence;
 mod action_summary;
 mod card_builder;
 mod card_identity;
 mod input_loading;
+mod observer;
+mod source;
 mod summary;
 
 use self::action_summary::next_action_summary;
 #[cfg(test)]
 use self::card_identity::unsafe_call_path;
-use self::input_loading::{load_diff_index, package_name};
+use self::observer::Observer;
+use self::source::{Inputs, ScanSource};
 use self::summary::summarize;
-use super::{receipts, scanner};
+#[cfg(test)]
+use super::receipts;
 use crate::api::{
     AnalysisMode, AnalyzeInput, AnalyzeOutput, DiffSource, DiscoveryOptions, FILE_TIMINGS_CAP,
     PerFileScanStats, RepoScanEvent, RepoScanPhase, RepoScanStatus, RepoStopReason, Scope,
 };
 use crate::domain::ReviewCard;
 use crate::freshness::AnalysisIdentity;
-use crate::input::workspace;
+#[cfg(test)]
+use crate::input::scope_git::{discover_repo, worktree_dirty};
 use crate::policy::PolicyState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-type RepoEventFn<'a> = &'a mut dyn FnMut(&RepoScanEvent) -> Result<(), String>;
-
 pub(crate) fn analyze(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery(
     input: AnalyzeInput,
     discovery: DiscoveryOptions,
 ) -> Result<AnalyzeOutput, String> {
-    analyze_with_receipts(input, true, discovery, None)
+    analyze_with_receipts(input, true, discovery, Observer::Silent)
 }
 
 pub(crate) fn analyze_with_discovery_and_progress<F>(
@@ -44,8 +48,7 @@ pub(crate) fn analyze_with_discovery_and_progress<F>(
 where
     F: FnMut(&RepoScanStatus) -> Result<(), String>,
 {
-    let mut events = |event: &RepoScanEvent| progress(&event.status);
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Progress(&mut progress))
 }
 
 pub(crate) fn analyze_with_discovery_and_repo_events<F>(
@@ -56,12 +59,12 @@ pub(crate) fn analyze_with_discovery_and_repo_events<F>(
 where
     F: FnMut(&RepoScanEvent) -> Result<(), String>,
 {
-    analyze_with_receipts(input, true, discovery, Some(&mut events))
+    analyze_with_receipts(input, true, discovery, Observer::Events(&mut events))
 }
 
 pub(crate) fn analyze_without_receipts(input: AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let discovery = default_discovery_for(&input);
-    analyze_with_receipts(input, false, discovery, None)
+    analyze_with_receipts(input, false, discovery, Observer::Silent)
 }
 
 fn default_discovery_for(input: &AnalyzeInput) -> DiscoveryOptions {
@@ -72,67 +75,90 @@ fn default_discovery_for(input: &AnalyzeInput) -> DiscoveryOptions {
     }
 }
 
+pub(crate) fn analyze_snapshot(
+    snapshot: &crate::LocalSourceSnapshot,
+    max_cards: Option<usize>,
+) -> Result<AnalyzeOutput, String> {
+    let input = AnalyzeInput {
+        root: snapshot.change_set().root.clone(),
+        scope: Scope::Diff,
+        diff: DiffSource::NoneRepoScan,
+        mode: AnalysisMode::Draft,
+        policy: crate::PolicyMode::Advisory,
+        include_unchanged_tests: true,
+        max_cards,
+    };
+    run(
+        input,
+        ScanSource::Snapshot(snapshot),
+        DiscoveryOptions::default(),
+        Observer::Silent,
+    )
+}
+
 fn analyze_with_receipts(
     input: AnalyzeInput,
     import_receipts: bool,
     discovery: DiscoveryOptions,
-    mut events: Option<RepoEventFn<'_>>,
+    observer: Observer<'_>,
+) -> Result<AnalyzeOutput, String> {
+    run(
+        input,
+        ScanSource::Checkout { import_receipts },
+        discovery,
+        observer,
+    )
+}
+
+fn run(
+    input: AnalyzeInput,
+    source: ScanSource<'_>,
+    discovery: DiscoveryOptions,
+    mut observer: Observer<'_>,
 ) -> Result<AnalyzeOutput, String> {
     let started = Instant::now();
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
-    let diff_index = load_diff_index(&input.diff)?;
+    let diff_index = source.diff(&input)?;
     let changed_files = diff_index.changed_file_count();
     let changed_non_rust_files = diff_index.changed_non_rust_file_count();
-    emit_repo_status(
-        &mut events,
-        repo_status(
-            RepoScanPhase::Discovering,
-            &started,
-            0,
-            0,
-            0,
-            None,
-            false,
-            None,
-        ),
-    )?;
-    let mut discovered_files = 0usize;
-    let all_rust_files = {
+    observer.status(repo_status(
+        RepoScanPhase::Discovering,
+        &started,
+        0,
+        0,
+        0,
+        None,
+        false,
+        None,
+    ))?;
+    let Inputs {
+        files: all_rust_files,
+        package,
+        policy: policy_state,
+        local_source,
+        receipts: receipt_index,
+        facts: tree_facts,
+        reach: reach_sources,
+    } = {
         let mut discovery_progress = |count: usize, path: &Path| {
-            discovered_files = count;
-            emit_repo_status(
-                &mut events,
-                repo_status(
-                    RepoScanPhase::Discovering,
-                    &started,
-                    discovered_files,
-                    0,
-                    0,
-                    Some(path.to_path_buf()),
-                    false,
-                    None,
-                ),
-            )
+            let discovered_files = count;
+            observer.status(repo_status(
+                RepoScanPhase::Discovering,
+                &started,
+                discovered_files,
+                0,
+                0,
+                Some(path.to_path_buf()),
+                false,
+                None,
+            ))
         };
-        workspace::discover_rust_files_with_progress(
-            &input.root,
-            &discovery,
-            Some(&mut discovery_progress),
-        )?
+        source.inputs(&input, &discovery, &mut discovery_progress)?
     };
-    discovered_files = all_rust_files.len();
-    let package = package_name(&input.root);
-    let policy_state = PolicyState::load(&input.root)?;
-    let receipt_index = if import_receipts {
-        receipts::ReceiptIndex::load(&input.root)?
-    } else {
-        receipts::ReceiptIndex::default()
-    };
-    // A diff was *supplied* when the source is Text or File (even if the
-    // parsed index is empty — an empty `git diff` is a valid zero-change diff,
-    // not a repo-scan trigger).  Only NoneRepoScan means "no diff at all" and
-    // should fall back to scanning everything.
-    let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
+    let discovered_files = all_rust_files.len();
+    // A selected source pair with zero edits must never widen to a repo scan.
+    let snapshot = matches!(source, ScanSource::Snapshot(_));
+    let diff_supplied = snapshot || !matches!(input.diff, DiffSource::NoneRepoScan);
     let candidate_files = if repo_mode || !diff_supplied {
         all_rust_files.clone()
     } else {
@@ -147,11 +173,26 @@ fn analyze_with_receipts(
     } else {
         diff_index.changed_rust_file_count()
     };
+    // Changed Rust files named by the diff that exist nowhere under the root
+    // were silently dropped from review. Record them so renderers report the
+    // narrowed scope instead of printing an honest-looking "no gaps found".
+    // Hostile refusals (traversal, absolute, symlink-escaping paths) are
+    // recorded separately: they keep the #1883 exit-0 contract and never
+    // trigger the wrong-root fail-closed error. Computed before the scan loop
+    // so partial status events carry both sets too.
+    let discovered: BTreeSet<&PathBuf> = all_rust_files.iter().collect();
+    let (unresolved_diff_files_set, rejected_diff_files_set) =
+        if !snapshot && !repo_mode && diff_supplied {
+            diff_index.partition_unresolved(&input.root, &discovered)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
 
     let mut cards = Vec::new();
     let mut identity_counts = BTreeMap::new();
     let max_cards = input.max_cards.unwrap_or(usize::MAX);
     let mut files_scanned = 0usize;
+    let mut parse_limited = false;
     let mut last_scanned_path = None;
     let mut scan_capped = false;
     // Collect per-file timings only when the candidate set is small enough to
@@ -165,53 +206,64 @@ fn analyze_with_receipts(
     } else {
         Vec::new()
     };
-    emit_repo_status(
-        &mut events,
-        repo_status(
+    observer.status(repo_status(
+        RepoScanPhase::Scanning,
+        &started,
+        discovered_files,
+        files_scanned,
+        cards.len(),
+        None,
+        false,
+        None,
+    ))?;
+    let mut external = absence::ExternalLedger::new(
+        &package,
+        policy_state.baseline_ids(),
+        if !snapshot && !repo_mode && diff_supplied && !candidate_files.is_empty() {
+            &all_rust_files
+        } else {
+            &[]
+        },
+    );
+    for rel in &candidate_files {
+        observer.status(repo_status(
             RepoScanPhase::Scanning,
             &started,
             discovered_files,
             files_scanned,
             cards.len(),
-            None,
+            Some(rel.clone()),
             false,
             None,
-        ),
-    )?;
-    for rel in &candidate_files {
-        emit_repo_status(
-            &mut events,
-            repo_status(
-                RepoScanPhase::Scanning,
-                &started,
-                discovered_files,
-                files_scanned,
-                cards.len(),
-                Some(rel.clone()),
-                false,
-                None,
-            ),
-        )?;
-        let file_result = scanner::scan_file(&input.root, rel, Some(&diff_index), repo_mode)?;
-        if collect_timings {
-            file_timings.push(PerFileScanStats {
-                file: rel.clone(),
-                scan_ms: file_result.scan_ms,
-            });
-        }
+        ))?;
+        let file_result = source.scan(&input.root, rel, &diff_index, repo_mode, &mut external)?;
+        parse_limited |= file_result.parse_limited;
+        let previous_cards = cards.len();
         files_scanned += 1;
         let mut build_ctx = card_builder::CardBuildContext {
-            root: &input.root,
+            reach_sources: &reach_sources,
             package: &package,
             receipt_index: &receipt_index,
             policy_state: &policy_state,
             identity_counts: &mut identity_counts,
+            tree_facts: &tree_facts,
         };
-        for scanned_site in file_result.sites {
-            cards.push(card_builder::build_card(&mut build_ctx, scanned_site));
+        cards.extend(
+            file_result
+                .sites
+                .into_iter()
+                .filter_map(|site| card_builder::build_card(&mut build_ctx, site)),
+        );
+        if collect_timings {
+            file_timings.push(PerFileScanStats {
+                file: rel.clone(),
+                scan_ms: file_result.scan_ms,
+                bytes: file_result.bytes,
+                lines: file_result.lines,
+                sites: (cards.len() - previous_cards) as u64,
+            });
         }
-        emit_repo_event(
-            &mut events,
+        observer.emit(
             repo_status(
                 RepoScanPhase::Scanning,
                 &started,
@@ -222,17 +274,21 @@ fn analyze_with_receipts(
                 false,
                 None,
             ),
-            Some(partial_analyze_output(
-                &input,
-                all_rust_files.len(),
-                changed_files,
-                changed_rust_files,
-                changed_non_rust_files,
-                &cards,
-                policy_state.baseline_ids(),
-                &policy_state,
-                &candidate_files,
-            )),
+            || {
+                Some(partial_analyze_output(
+                    &input,
+                    all_rust_files.len(),
+                    changed_files,
+                    changed_rust_files,
+                    changed_non_rust_files,
+                    &cards,
+                    policy_state.baseline_ids(),
+                    &policy_state,
+                    &candidate_files,
+                    &unresolved_diff_files_set,
+                    &rejected_diff_files_set,
+                ))
+            },
         )?;
         last_scanned_path = Some(rel.clone());
     }
@@ -263,6 +319,16 @@ fn analyze_with_receipts(
     } else {
         BTreeSet::new()
     };
+    // Only a complete selection can establish the absence of a card.
+    // In particular, selected owners never cover every site in their file.
+    let can_establish_absence = !snapshot
+        && !scan_capped
+        && !parse_limited
+        && unresolved_diff_files_set.is_empty()
+        && rejected_diff_files_set.is_empty()
+        && discovery.include.is_empty()
+        && discovery.exclude.is_empty()
+        && discovery.max_files.is_none();
     let summary = summarize(
         all_rust_files.len(),
         changed_files,
@@ -273,14 +339,16 @@ fn analyze_with_receipts(
         &input.scope,
         policy_state.baseline_ids(),
         &policy_state,
-        &candidate_files,
+        can_establish_absence.then_some(match input.scope {
+            Scope::Repo => absence::Coverage::Repo(&input.root, &candidate_files),
+            Scope::Diff => absence::Coverage::External(external.verified),
+        }),
         // Carry the cap decision onto the summary so every consumer projects the
         // same partial-scan truth the status event already reports, instead of
         // re-deriving it from unsafe_sites > cards.
         scan_capped,
         input.max_cards,
     );
-    let coverage_snapshot = policy_state.coverage_snapshot.clone();
     let output = AnalyzeOutput {
         analysis_identity: AnalysisIdentity::new(input.scope.as_str()),
         schema_version: "0.1".to_string(),
@@ -292,7 +360,10 @@ fn analyze_with_receipts(
         summary,
         cards,
         diff_scoped_files: diff_scoped_files_set,
-        coverage_snapshot,
+        unresolved_diff_files: unresolved_diff_files_set,
+        rejected_diff_files: rejected_diff_files_set,
+        coverage_snapshot: policy_state.coverage_snapshot,
+        local_source,
     };
     // Emit a final status event.  A capped scan emits a partial status that
     // carries stop_reason=max_cards and cap=N so consumers and the gate
@@ -322,7 +393,7 @@ fn analyze_with_receipts(
             final_file_timings,
         )
     };
-    emit_repo_event(&mut events, final_status, Some(output.clone()))?;
+    observer.emit(final_status, || Some(output.clone()))?;
     Ok(output)
 }
 
@@ -488,6 +559,8 @@ fn partial_analyze_output(
     baseline_ids: &BTreeSet<String>,
     policy_state: &PolicyState,
     candidate_files: &[PathBuf],
+    unresolved_diff_files: &BTreeSet<PathBuf>,
+    rejected_diff_files: &BTreeSet<PathBuf>,
 ) -> AnalyzeOutput {
     let repo_mode = matches!(input.scope, Scope::Repo) || matches!(input.mode, AnalysisMode::Repo);
     let diff_supplied = !matches!(input.diff, DiffSource::NoneRepoScan);
@@ -511,7 +584,7 @@ fn partial_analyze_output(
         &input.scope,
         baseline_ids,
         policy_state,
-        candidate_files,
+        None,
         // A partial event is emitted mid-scan, before the cap is applied, so it is
         // never a capped result.
         false,
@@ -528,29 +601,12 @@ fn partial_analyze_output(
         summary,
         cards,
         diff_scoped_files: diff_scoped_files_set,
+        unresolved_diff_files: unresolved_diff_files.clone(),
+        rejected_diff_files: rejected_diff_files.clone(),
         coverage_snapshot: policy_state.coverage_snapshot.clone(),
+        // Partial events are emitted only for checkout scans.
+        local_source: None,
     }
-}
-
-fn emit_repo_status(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-) -> Result<(), String> {
-    emit_repo_event(events, status, None)
-}
-
-fn emit_repo_event(
-    events: &mut Option<RepoEventFn<'_>>,
-    status: RepoScanStatus,
-    partial_output: Option<AnalyzeOutput>,
-) -> Result<(), String> {
-    if let Some(events) = events.as_deref_mut() {
-        events(&RepoScanEvent {
-            status,
-            partial_output,
-        })?;
-    }
-    Ok(())
 }
 
 #[allow(
@@ -1065,6 +1121,7 @@ mod tests {
                 false,
                 None,
                 &[],
+                "pending",
             );
             assert!(
                 summary.contains(expected),
@@ -1087,6 +1144,7 @@ mod tests {
             false,
             None,
             &[],
+            "pending",
         );
         assert!(
             summary.contains("human deep-review witness receipt"),
@@ -1108,6 +1166,7 @@ mod tests {
             false,
             None,
             &[],
+            "pending",
         );
         assert!(miri_supported.contains("Miri"));
         assert!(miri_supported.contains("cargo-careful"));
@@ -1128,6 +1187,7 @@ mod tests {
             false,
             None,
             &[],
+            "pending",
         );
 
         assert!(summary.contains("inline_asm"));
@@ -1135,6 +1195,73 @@ mod tests {
         assert!(summary.contains("guard evidence"));
         assert!(summary.contains("human deep-review receipt"));
         assert!(!summary.contains("local guard that discharges"));
+    }
+
+    #[test]
+    fn asm_contradiction_cards_route_to_code_fix_next_action() {
+        use crate::domain::{EvidenceState, ObligationEvidence, SafetyObligation};
+
+        let contradiction = |summary: &str| {
+            vec![ObligationEvidence {
+                obligation: SafetyObligation::new("asm", "inline asm obligations"),
+                contract: EvidenceState::missing("contract"),
+                discharge: EvidenceState::missing(summary),
+                reach: EvidenceState::missing("reach"),
+                witness: EvidenceState::missing("witness"),
+            }]
+        };
+        for (class, summary, public) in [
+            (
+                ReviewClass::ContractMissing,
+                "asm template addresses memory while options declare nomem",
+                true,
+            ),
+            (
+                ReviewClass::GuardMissing,
+                "asm template writes memory through its destination operand while options declare readonly",
+                false,
+            ),
+        ] {
+            let evidence = contradiction(summary);
+            let action = next_action_summary(
+                &class,
+                "inline_asm",
+                public,
+                "private",
+                &[],
+                &evidence,
+                false,
+                None,
+                &[],
+                "pending",
+            );
+            assert!(
+                action.contains("Review the self-contradictory `asm!` options manually and remove"),
+                "{class:?} contradiction next action `{action}` should route to the code fix"
+            );
+            assert!(!action.contains("# Safety"));
+            assert!(!action.contains("human deep-review receipt"));
+        }
+
+        // Sound inline_asm evidence keeps the existing manual-review routing.
+        let sound = contradiction("No obligation-specific guard code was detected");
+        let action = next_action_summary(
+            &ReviewClass::GuardMissing,
+            "inline_asm",
+            false,
+            "private",
+            &[],
+            &sound,
+            false,
+            None,
+            &[],
+            "pending",
+        );
+        assert!(
+            action.contains("register, memory, and target invariants"),
+            "sound asm action `{action}` should keep the manual invariant review"
+        );
+        assert!(!action.contains("self-contradictory"));
     }
 
     #[test]
@@ -1150,6 +1277,7 @@ mod tests {
             false,
             None,
             &[],
+            "pending",
         );
 
         assert!(summary.contains("pin_unchecked"));
@@ -1173,6 +1301,7 @@ mod tests {
             false,
             None,
             &[],
+            "pending",
         );
 
         assert!(summary.contains("unsafe_fn_call"));
@@ -1220,6 +1349,167 @@ mod tests {
         );
         assert_eq!(output.cards[0].site.owner, Some("source_root".to_string()));
         Ok(())
+    }
+
+    /// First narrow measured claim, #2231: within the declared aperture —
+    /// single-line `NonNull::new_unchecked(ident)` with a plain identifier
+    /// argument in the `nonnull_*` guard-shape fixtures — every seam is
+    /// enumerated source-first (analyzer output is never consulted for the
+    /// denominator), then each seam must produce exactly one
+    /// `NonNullUnchecked` card whose non-nullness evidence is correct for
+    /// the same pointer: present and naming the pointer on positive guard
+    /// fixtures, absent on negative controls (reassigned, shadowed, or
+    /// unrelated-pointer guards).
+    ///
+    /// The `nonnull_*` family scope is load-bearing, not a convenience:
+    /// positivity is inferred from the guard-shape fixture name, which is
+    /// only meaningful inside that family. A role-taxonomy fixture such as
+    /// `mixed_source_roles` (#2227) holds a `SAFETY`-comment-only production
+    /// seam with no code guard; the name rule would mislabel it positive
+    /// while the analyzer correctly leaves its evidence missing (a `SAFETY`
+    /// comment is not a guard). That seam is pinned by #2227's inventory
+    /// test, not by this aperture.
+    ///
+    /// Fixture-bound by construction: this measures the pinned corpus, not
+    /// unfamiliar code, and earns no global recall claim.
+    #[test]
+    fn nonnull_aperture_denominator_measures_same_pointer_evidence() -> Result<(), String> {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture_root = workspace.join("fixtures");
+        let mut seams: Vec<(String, PathBuf, usize, String, bool)> = Vec::new();
+        let mut entries = fs::read_dir(&fixture_root)
+            .map_err(|err| format!("read fixtures failed: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read fixtures failed: {err}"))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let fixture = entry.file_name().to_string_lossy().into_owned();
+            if !fixture.starts_with("nonnull_") {
+                continue;
+            }
+            collect_aperture_seams(&entry.path(), &entry.path(), &fixture, &mut seams)?;
+        }
+        assert!(!seams.is_empty(), "aperture denominator must not be empty");
+
+        let mut recalled = 0usize;
+        let mut evidence_correct = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (fixture, rel, line, pointer, positive) in &seams {
+            let output = fixture_output(fixture)?;
+            let cards: Vec<&ReviewCard> = output
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.operation.family == OperationFamily::NonNullUnchecked
+                        && card.site.location.line == *line
+                })
+                .collect();
+            if cards.len() != 1 {
+                failures.push(format!(
+                    "{fixture} {}:{line}: expected 1 NonNullUnchecked card, found {}",
+                    rel.display(),
+                    cards.len()
+                ));
+                continue;
+            }
+            recalled += 1;
+            let card = cards[0];
+            let evidence = card
+                .obligation_evidence
+                .iter()
+                .find(|evidence| evidence.obligation.key == "non-null");
+            match (positive, evidence) {
+                (true, Some(evidence))
+                    if evidence.discharge.present
+                        && evidence.discharge.summary.contains(pointer.as_str()) =>
+                {
+                    evidence_correct += 1;
+                }
+                (false, None) => {
+                    evidence_correct += 1;
+                }
+                (false, Some(evidence)) if !evidence.discharge.present => {
+                    evidence_correct += 1;
+                }
+                _ => failures.push(format!(
+                    "{fixture} {}:{line}: same-pointer evidence wrong for pointer `{pointer}` (positive={positive})",
+                    rel.display()
+                )),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "aperture misses (denominator {}):\n{}",
+            seams.len(),
+            failures.join("\n")
+        );
+        assert_eq!(recalled, seams.len());
+        assert_eq!(evidence_correct, seams.len());
+        Ok(())
+    }
+
+    fn collect_aperture_seams(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        fixture: &str,
+        seams: &mut Vec<(String, PathBuf, usize, String, bool)>,
+    ) -> Result<(), String> {
+        let mut entries = fs::read_dir(dir)
+            .map_err(|err| format!("read {} failed: {err}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("read {} failed: {err}", dir.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_aperture_seams(root, &path, fixture, seams)?;
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = fs::read_to_string(&path)
+                .map_err(|err| format!("read {} failed: {err}", path.display()))?;
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(pointer) = aperture_pointer(line) {
+                    seams.push((
+                        fixture.to_string(),
+                        path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+                        idx + 1,
+                        pointer,
+                        !fixture.contains("not_guard") && !fixture.contains("not_evidence"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declared aperture: one line contains `NonNull::new_unchecked(ident)`
+    /// with a plain identifier argument and no turbofish. Returns the pointer
+    /// identifier lowercased, matching the discharge summary convention
+    /// (`nullability_guard_pointer` lowercases before summarizing), so the
+    /// same-pointer substring check is case-stable. Everything else
+    /// (multiline, turbofish, UFCS, macros, non-ident arguments) is outside
+    /// the aperture by construction.
+    fn aperture_pointer(line: &str) -> Option<String> {
+        let marker = "NonNull::new_unchecked(";
+        let start = line.find(marker)? + marker.len();
+        let rest = &line[start..];
+        let end = rest.find(')')?;
+        let arg = rest[..end].trim();
+        if arg.is_empty()
+            || !arg
+                .chars()
+                .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+            || arg.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(arg.to_ascii_lowercase())
     }
 
     #[test]
@@ -1443,6 +1733,175 @@ diff --git a/src/binding.cpp b/src/binding.cpp
         assert_eq!(first_partial.summary.changed_rust_files, 1);
         assert_eq!(first_partial.summary.changed_non_rust_files, 2);
         assert_eq!(first_partial.cards.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_scope_records_changed_rust_files_missing_from_the_root() -> Result<(), String> {
+        let root = unique_temp_dir("unsafe-review-unresolved-diff")?;
+        fs::create_dir_all(root.join("src")).map_err(|err| format!("create src failed: {err}"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"unresolved-diff-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .map_err(|err| format!("write Cargo.toml failed: {err}"))?;
+        fs::write(root.join("src/lib.rs"), "pub unsafe fn present() {}\n")
+            .map_err(|err| format!("write src file failed: {err}"))?;
+        let diff = r#"diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,0 +1,1 @@
++pub unsafe fn present() {}
+diff --git a/src/missing.rs b/src/missing.rs
+--- a/src/missing.rs
++++ b/src/missing.rs
+@@ -1,0 +1,1 @@
++pub unsafe fn absent() {}
+"#;
+
+        let mut partials = Vec::new();
+        let output = analyze_with_discovery_and_repo_events(
+            AnalyzeInput {
+                root: root.clone(),
+                scope: Scope::Diff,
+                diff: DiffSource::Text(diff.to_string()),
+                mode: AnalysisMode::Draft,
+                policy: PolicyMode::Advisory,
+                include_unchanged_tests: true,
+                max_cards: None,
+            },
+            DiscoveryOptions::default(),
+            |event| {
+                if let Some(partial) = &event.partial_output
+                    && event.status.phase == RepoScanPhase::Scanning
+                {
+                    partials.push(partial.clone());
+                }
+                Ok(())
+            },
+        )?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(output.summary.changed_rust_files, 2);
+        assert_eq!(
+            output.unresolved_diff_files,
+            BTreeSet::from([PathBuf::from("src/missing.rs")]),
+            "the absent diff path must be recorded, not silently dropped"
+        );
+        assert!(
+            output
+                .diff_scoped_files
+                .contains(&PathBuf::from("src/lib.rs")),
+            "the present file must still resolve and scan"
+        );
+        assert!(
+            partials
+                .iter()
+                .all(|partial| partial.unresolved_diff_files == output.unresolved_diff_files),
+            "partial snapshots must carry the same narrowed-scope truth"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_scope_rejects_traversal_paths_without_failing() -> Result<(), String> {
+        let root = unique_temp_dir("unsafe-review-rejected-diff")?;
+        fs::create_dir_all(root.join("src")).map_err(|err| format!("create src failed: {err}"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rejected-diff-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .map_err(|err| format!("write Cargo.toml failed: {err}"))?;
+        fs::write(root.join("src/lib.rs"), "pub unsafe fn present() {}\n")
+            .map_err(|err| format!("write src file failed: {err}"))?;
+        let diff = r#"diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,0 +1,1 @@
++pub unsafe fn present() {}
+diff --git a/etc/passwd.rs b/../../../../etc/passwd.rs
+--- a/etc/passwd.rs
++++ b/../../../../etc/passwd.rs
+@@ -1,0 +1,1 @@
++pub unsafe fn hostile() {}
+"#;
+
+        let output = analyze_with_discovery(
+            AnalyzeInput {
+                root: root.clone(),
+                scope: Scope::Diff,
+                diff: DiffSource::Text(diff.to_string()),
+                mode: AnalysisMode::Draft,
+                policy: PolicyMode::Advisory,
+                include_unchanged_tests: true,
+                max_cards: None,
+            },
+            DiscoveryOptions::default(),
+        )?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(output.summary.changed_rust_files, 2);
+        assert!(
+            output.unresolved_diff_files.is_empty(),
+            "traversal paths are refusals, not wrong-root evidence: {:?}",
+            output.unresolved_diff_files
+        );
+        assert_eq!(
+            output.rejected_diff_files,
+            BTreeSet::from([PathBuf::from("../../../../etc/passwd.rs")]),
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn diff_scope_rejects_symlink_escaping_paths() -> Result<(), String> {
+        let outside = unique_temp_dir("unsafe-review-rejected-outside")?;
+        fs::create_dir_all(outside.join("src"))
+            .map_err(|err| format!("create src failed: {err}"))?;
+        let root = unique_temp_dir("unsafe-review-rejected-link-root")?;
+        fs::create_dir_all(root.join("src")).map_err(|err| format!("create src failed: {err}"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rejected-link-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .map_err(|err| format!("write Cargo.toml failed: {err}"))?;
+        fs::write(root.join("src/lib.rs"), "pub unsafe fn present() {}\n")
+            .map_err(|err| format!("write src file failed: {err}"))?;
+        std::os::unix::fs::symlink(&outside, root.join("external-link"))
+            .map_err(|err| format!("create symlink failed: {err}"))?;
+        let diff = r#"diff --git a/external-link/src/lib.rs b/external-link/src/lib.rs
+--- a/external-link/src/lib.rs
++++ b/external-link/src/lib.rs
+@@ -1,0 +1,1 @@
++pub unsafe fn hostile() {}
+"#;
+
+        let output = analyze_with_discovery(
+            AnalyzeInput {
+                root: root.clone(),
+                scope: Scope::Diff,
+                diff: DiffSource::Text(diff.to_string()),
+                mode: AnalysisMode::Draft,
+                policy: PolicyMode::Advisory,
+                include_unchanged_tests: true,
+                max_cards: None,
+            },
+            DiscoveryOptions::default(),
+        )?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        fs::remove_dir_all(&outside).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(output.summary.changed_rust_files, 1);
+        assert!(
+            output.unresolved_diff_files.is_empty(),
+            "symlink escapes are refusals, not wrong-root evidence: {:?}",
+            output.unresolved_diff_files
+        );
+        assert_eq!(
+            output.rejected_diff_files,
+            BTreeSet::from([PathBuf::from("external-link/src/lib.rs")]),
+        );
         Ok(())
     }
 
@@ -1953,6 +2412,68 @@ mod tests {
             );
             assert!(card.id.0.contains("nonnull-unchecked"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nullability_keeps_pointer_live_open() -> Result<(), String> {
+        // A same-receiver null check is genuine non-nullness evidence, but it
+        // must not discharge the pointer-live obligation: the allocation may
+        // still be dead, small, misaligned, or invalid to access.
+        let output = fixture_output("raw_pointer_read_same_receiver_is_null_guard")?;
+        let card = single_card("raw_pointer_read_same_receiver_is_null_guard", &output)?;
+
+        assert!(
+            !obligation_discharge_present(card, "pointer-live"),
+            "null-only guard must leave pointer-live open"
+        );
+        let live = card
+            .obligation_evidence
+            .iter()
+            .find(|evidence| evidence.obligation.key == "pointer-live")
+            .ok_or_else(|| "card must carry a pointer-live obligation".to_string())?;
+        assert!(
+            live.discharge
+                .summary
+                .contains("Nullability guard code was detected"),
+            "the observed null check must be retained as a true fact: {}",
+            live.discharge.summary
+        );
+        assert!(
+            live.discharge
+                .summary
+                .contains("liveness remains unresolved"),
+            "the residual obligation must stay visible: {}",
+            live.discharge.summary
+        );
+        assert!(
+            card.next_action.summary.contains("pointer is live"),
+            "next action must still require liveness evidence: {}",
+            card.next_action.summary
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_origin_keeps_pointer_live_present() -> Result<(), String> {
+        // Genuine same-origin evidence still discharges pointer-live with
+        // unchanged wording.
+        let output = fixture_output("vec_from_raw_parts_manuallydrop_origin")?;
+        let card = single_card("vec_from_raw_parts_manuallydrop_origin", &output)?;
+
+        assert!(
+            obligation_discharge_present(card, "pointer-live"),
+            "same-origin evidence must keep pointer-live present"
+        );
+        let live = card
+            .obligation_evidence
+            .iter()
+            .find(|evidence| evidence.obligation.key == "pointer-live")
+            .ok_or_else(|| "card must carry a pointer-live obligation".to_string())?;
+        assert_eq!(
+            live.discharge.summary,
+            "Vec::from_raw_parts same-origin pointer/capacity evidence was detected"
+        );
         Ok(())
     }
 
@@ -4091,8 +4612,8 @@ pub fn read_at(offset: i32) -> Result<usize, ()> {
 
     #[test]
     fn vec_from_raw_parts_uses_vec_operation_family() -> Result<(), String> {
-        let output = fixture_output("vec_from_raw_parts")?;
-        let card = single_card("vec_from_raw_parts", &output)?;
+        let output = fixture_output("vec_from_raw_parts_manuallydrop_origin")?;
+        let card = single_card("vec_from_raw_parts_manuallydrop_origin", &output)?;
 
         assert_eq!(card.site.kind, UnsafeSiteKind::Operation);
         assert_eq!(card.operation.family, OperationFamily::VecFromRawParts);
@@ -4743,6 +5264,72 @@ pub fn read_at(offset: i32) -> Result<usize, ()> {
                 card.missing.iter().any(|missing| missing.kind == "guard"),
                 "{fixture} must not resolve the initialized-memory guard prompt"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maybeuninit_assume_init_drop_credits_dominating_state_bit_guard() -> Result<(), String> {
+        // The Crossbeam shape carries a second (deref) card, so select the
+        // drop card by family instead of asserting a single card.
+        let output = fixture_output("maybeuninit_assume_init_drop_state_bit_guard")?;
+        let Some(card) = output
+            .cards
+            .iter()
+            .find(|card| card.operation.family == OperationFamily::MaybeUninitAssumeInit)
+        else {
+            return Err("state-bit guard fixture should emit a drop card".to_string());
+        };
+
+        assert_eq!(card.site.kind, UnsafeSiteKind::Operation);
+        assert!(
+            matches!(
+                card.class,
+                ReviewClass::GuardedUnwitnessed | ReviewClass::UnsafeUnreached
+            ),
+            "guard fixture should classify as guarded, got {:?}",
+            card.class
+        );
+        assert!(obligation_discharge_present(card, "initialized"));
+        let Some(evidence) = card
+            .obligation_evidence
+            .iter()
+            .find(|evidence| evidence.obligation.key == "initialized")
+        else {
+            return Err("state-bit guard fixture should carry initialized evidence".to_string());
+        };
+        assert!(
+            evidence.discharge.summary.contains("WRITE")
+                || evidence.discharge.summary.contains("write"),
+            "summary names the bit: {}",
+            evidence.discharge.summary
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maybeuninit_assume_init_drop_rejects_ungoverning_state_bit_guards() -> Result<(), String> {
+        for (fixture, owner) in [
+            (
+                "maybeuninit_assume_init_drop_state_bit_other_slot_not_guard",
+                "drop_unrelated_state",
+            ),
+            (
+                "maybeuninit_assume_init_drop_state_bit_wrong_arm_not_guard",
+                "drop_when_unset",
+            ),
+        ] {
+            let output = fixture_output(fixture)?;
+            let Some(card) = output.cards.iter().find(|card| {
+                card.operation.family == OperationFamily::MaybeUninitAssumeInit
+                    && card.site.owner.as_deref() == Some(owner)
+            }) else {
+                return Err(format!("{fixture} should emit a drop card"));
+            };
+
+            assert_eq!(card.site.kind, UnsafeSiteKind::Operation);
+            assert_eq!(card.class, ReviewClass::GuardMissing);
+            assert!(!obligation_discharge_present(card, "initialized"));
         }
         Ok(())
     }
@@ -5913,6 +6500,156 @@ unsafe extern "C" {
     }
 
     #[test]
+    fn ffi_bound_return_reports_checked_discharge() -> Result<(), String> {
+        let output = fixture_output("ffi_return_value_checked_guard")?;
+        let card = single_card("ffi_return_value_checked_guard", &output)?;
+
+        assert_eq!(card.operation.family, OperationFamily::Ffi);
+        assert!(
+            card.obligation_evidence
+                .iter()
+                .any(|evidence| evidence.obligation.key == "return-value"),
+            "a bound FFI return must carry the return-value obligation"
+        );
+        assert!(obligation_discharge_present(card, "return-value"));
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_guarded_pointer_call_carries_no_invented_obligation() -> Result<(), String> {
+        // #2315: a dominating null check is an observed caller fact. It must
+        // not create the callee requirement it might one day satisfy, so no
+        // `argument` obligation may appear even when the check dominates.
+        let output = fixture_output("ffi_argument_null_check_guard")?;
+        let card = single_card("ffi_argument_null_check_guard", &output)?;
+
+        assert_eq!(card.operation.family, OperationFamily::Ffi);
+        assert!(
+            card.obligation_evidence
+                .iter()
+                .all(|evidence| evidence.obligation.key != "argument"),
+            "a null check must not invent a call-argument obligation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_unguarded_and_integer_calls_carry_no_invented_obligation() -> Result<(), String> {
+        // #2315: raw-pointer parameter syntax alone must not create a
+        // non-null/validity requirement, and integer parameters never did.
+        let output = fixture_output("ffi_argument_unguarded_not_guard")?;
+        assert_eq!(output.cards.len(), 2);
+
+        for owner in ["unguarded", "added"] {
+            let card = output
+                .cards
+                .iter()
+                .find(|card| card.site.owner.as_deref() == Some(owner))
+                .ok_or(format!("missing card for the {owner} call"))?;
+            assert!(
+                card.obligation_evidence
+                    .iter()
+                    .all(|evidence| evidence.obligation.key != "argument"),
+                "{owner}: parameter syntax must not invent a call-argument obligation"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_nullable_controls_carry_no_invented_obligation() -> Result<(), String> {
+        // #2315 required controls: sentinel, len-coupled, optional-out, and
+        // opaque-handle APIs plus a different-argument check and a
+        // declaration-less guarded call. None may gain an `argument`
+        // obligation from syntax or observed guards.
+        let output = fixture_output("ffi_argument_nullable_no_invented_obligation")?;
+        assert_eq!(output.cards.len(), 6);
+
+        for card in &output.cards {
+            assert_eq!(card.operation.family, OperationFamily::Ffi);
+            assert!(
+                card.obligation_evidence
+                    .iter()
+                    .all(|evidence| evidence.obligation.key != "argument"),
+                "{:?}: nullable/relational APIs must not gain an invented obligation",
+                card.site.owner
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn movement_context_card_is_not_new() -> Result<(), String> {
+        let output = fixture_output("movement_context_card_not_new")?;
+        let card = single_card("movement_context_card_not_new", &output)?;
+
+        assert_eq!(card.operation.family, OperationFamily::Ffi);
+        assert!(
+            !card.site.changed,
+            "a card on an unchanged line near added lines is context, not introduced"
+        );
+        assert_eq!(output.summary.cards, 1);
+        assert_eq!(output.summary.new_gaps, 0);
+        assert_eq!(output.summary.open_actionable_gaps, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_bound_return_without_check_reports_missing_discharge() -> Result<(), String> {
+        for fixture in [
+            "ffi_return_value_unchecked_not_guard",
+            "ffi_return_value_debug_assert_not_guard",
+        ] {
+            let output = fixture_output(fixture)?;
+            let card = single_card(fixture, &output)?;
+
+            assert_eq!(card.operation.family, OperationFamily::Ffi);
+            assert!(
+                card.obligation_evidence
+                    .iter()
+                    .any(|evidence| evidence.obligation.key == "return-value"),
+                "{fixture}: a bound FFI return must carry the return-value obligation"
+            );
+            assert!(
+                !obligation_discharge_present(card, "return-value"),
+                "{fixture}: an unchecked or debug_assert-only return must stay missing"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_discarded_return_carries_no_return_value_obligation() -> Result<(), String> {
+        for fixture in [
+            "ffi_return_value_ignored_no_obligation",
+            "ffi_return_value_discard_no_obligation",
+        ] {
+            let output = fixture_output(fixture)?;
+            let card = single_card(fixture, &output)?;
+
+            assert_eq!(card.operation.family, OperationFamily::Ffi);
+            assert!(
+                card.obligation_evidence
+                    .iter()
+                    .all(|evidence| evidence.obligation.key != "return-value"),
+                "{fixture}: an ignored or discarded FFI return must not gain the obligation"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn movement_added_site_is_new() -> Result<(), String> {
+        let output = fixture_output("ffi_call_sanitizer_route")?;
+        let card = single_card("ffi_call_sanitizer_route", &output)?;
+
+        assert!(card.site.changed, "a card on an added line is introduced");
+        assert_eq!(output.summary.new_gaps, 1);
+        assert_eq!(output.summary.open_actionable_gaps, 1);
+        Ok(())
+    }
+
+    #[test]
     fn card_identity_counts_duplicate_sites() -> Result<(), String> {
         let output = fixture_output("duplicate_raw_pointer_reads")?;
         if output.cards.len() != 2 {
@@ -5991,11 +6728,15 @@ unsafe extern "C" {
     fn imported_receipt_marks_witness_evidence_present_by_exact_card_identity() -> Result<(), String>
     {
         let root = copy_fixture_to_temp("raw_pointer_alignment", "unsafe-review-receipt-match")?;
-        let card_id = single_card("raw_pointer_alignment", &fixture_output_at(&root)?)?
-            .id
-            .0
-            .clone();
-        write_receipt(&root, &card_id)?;
+        git_init_for_receipts(&root)?;
+        let first = fixture_output_at(&root)?;
+        let scope = first.scope.as_str().to_string();
+        let probed = first
+            .cards
+            .into_iter()
+            .next()
+            .ok_or_else(|| "raw_pointer_alignment should emit exactly one card".to_string())?;
+        write_bound_receipt_for_card(&root, &probed, &scope, "miri", "ran")?;
 
         let output = fixture_output_at(&root)?;
         let card = single_card("raw_pointer_alignment receipt", &output)?;
@@ -6072,11 +6813,13 @@ unsafe extern "C" {
     fn ffi_human_review_receipt_marks_witness_evidence_present_only() -> Result<(), String> {
         let root =
             copy_fixture_to_temp("ffi_missing_boundary_contract", "unsafe-review-ffi-receipt")?;
-        let card_id = single_card("ffi_missing_boundary_contract", &fixture_output_at(&root)?)?
-            .id
-            .0
-            .clone();
-        write_receipt_with_tool_and_strength(&root, &card_id, "human-deep-review", "reviewed")?;
+        git_init_for_receipts(&root)?;
+        let first = fixture_output_at(&root)?;
+        let scope = first.scope.as_str().to_string();
+        let probed = first.cards.into_iter().next().ok_or_else(|| {
+            "ffi_missing_boundary_contract should emit exactly one card".to_string()
+        })?;
+        write_bound_receipt_for_card(&root, &probed, &scope, "human-deep-review", "reviewed")?;
 
         let output = fixture_output_at(&root)?;
         let card = single_card("ffi_missing_boundary_contract receipt", &output)?;
@@ -6119,13 +6862,16 @@ unsafe extern "C" {
             "ffi_missing_boundary_contract",
             "unsafe-review-external-reach-receipt",
         )?;
-        let card_id = single_card("ffi_missing_boundary_contract", &fixture_output_at(&root)?)?
-            .id
-            .0
-            .clone();
-        write_receipt_with_tool_and_strength(
+        git_init_for_receipts(&root)?;
+        let first = fixture_output_at(&root)?;
+        let scope = first.scope.as_str().to_string();
+        let probed = first.cards.into_iter().next().ok_or_else(|| {
+            "ffi_missing_boundary_contract should emit exactly one card".to_string()
+        })?;
+        write_bound_receipt_for_card(
             &root,
-            &card_id,
+            &probed,
+            &scope,
             "external-integration-test",
             "site_reached",
         )?;
@@ -6165,10 +6911,11 @@ unsafe extern "C" {
 
         assert_eq!(card.operation.family, OperationFamily::RawPointerRead);
         assert_eq!(card.class, ReviewClass::GuardMissing);
-        assert!(card.witness.present);
-        assert!(card.witness.summary.contains("miri"));
-        assert!(card.witness.summary.contains("ran"));
-        assert!(!card.missing.iter().any(|missing| missing.kind == "witness"));
+        // The committed fixture receipt is an unbound legacy receipt: it
+        // stays visible with the reason it cannot count as current evidence.
+        assert!(!card.witness.present);
+        assert!(card.witness.summary.contains("unbound legacy receipt"));
+        assert!(card.missing.iter().any(|missing| missing.kind == "witness"));
         assert!(card.missing.iter().any(|missing| missing.kind == "guard"));
         assert!(
             !obligation_discharge_present(card, "alignment"),
@@ -6177,7 +6924,8 @@ unsafe extern "C" {
         assert!(
             card.obligation_evidence
                 .iter()
-                .all(|evidence| evidence.witness.present)
+                .all(|evidence| !evidence.witness.present),
+            "the unbound legacy receipt must not satisfy witness evidence"
         );
         Ok(())
     }
@@ -6325,10 +7073,6 @@ evidence = "test fixture"
         .map_err(|err| format!("write policy ledger failed: {err}"))
     }
 
-    fn write_receipt(root: &Path, card_id: &str) -> Result<(), String> {
-        write_receipt_with_strength(root, card_id, "ran")
-    }
-
     fn write_receipt_with_strength(
         root: &Path,
         card_id: &str,
@@ -6368,6 +7112,105 @@ evidence = "test fixture"
   "command": "{command}",
   "limitations": ["fixture only"]
 }}"#
+            ),
+        )
+        .map_err(|err| format!("write receipt failed: {err}"))
+    }
+
+    /// Initialize a git work tree in `root` with its current contents
+    /// committed and the receipt store ignored, for bound-receipt tests.
+    fn git_init_for_receipts(root: &Path) -> Result<(), String> {
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "receipt test"],
+            vec!["config", "user.email", "receipt@example.test"],
+        ] {
+            run_git(root, &args)?;
+        }
+        fs::write(root.join(".gitignore"), ".unsafe-review/\n")
+            .map_err(|err| format!("write test gitignore failed: {err}"))?;
+        run_git(root, &["add", "-A"])?;
+        run_git(root, &["commit", "-qm", "fixture base"])?;
+        Ok(())
+    }
+
+    fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|err| format!("run git {args:?} failed: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|err| format!("git {args:?} output is not UTF-8: {err}"))
+    }
+
+    /// Write a bound receipt for `card` into `root`, mirroring the analyzed
+    /// card through the same constructor the card builder uses at import
+    /// time. Capture completeness is established on the recorded side, so
+    /// the receipt imports as applicable on the clean tree.
+    fn write_bound_receipt_for_card(
+        root: &Path,
+        card: &ReviewCard,
+        scope: &str,
+        tool: &str,
+        strength: &str,
+    ) -> Result<(), String> {
+        let command = card
+            .routes
+            .iter()
+            .find_map(|route| route.command.clone())
+            .ok_or_else(|| format!("card {} has no routable command", card.id.0))?;
+        let facts = match discover_repo(root) {
+            Ok(facts) => receipts::CurrentTreeFacts {
+                scope: scope.to_string(),
+                head_commit: facts.head_commit,
+                repo_dirty: worktree_dirty(&facts.toplevel),
+            },
+            Err(_) => receipts::CurrentTreeFacts {
+                scope: scope.to_string(),
+                head_commit: None,
+                repo_dirty: None,
+            },
+        };
+        let mut recorded = receipts::current_binding_for_parts(
+            &card.id.0,
+            card.operation.family.as_str(),
+            card.site.owner.as_deref(),
+            &card.site.location.file,
+            &card.site.snippet,
+            &card.routes,
+            &facts,
+        );
+        recorded.captured_complete = Some(true);
+        let subject = serde_json::to_value(&recorded)
+            .map_err(|err| format!("serialize test subject failed: {err}"))?;
+        let receipt_dir = root.join(".unsafe-review").join("receipts");
+        fs::create_dir_all(&receipt_dir)
+            .map_err(|err| format!("create {} failed: {err}", receipt_dir.display()))?;
+        fs::write(
+            receipt_dir.join(format!("{}.json", tool.replace('-', "_"))),
+            format!(
+                r#"{{
+  "schema_version": "0.1",
+  "card_id": "{card_id}",
+  "tool": "{tool}",
+  "strength": "{strength}",
+  "author": "core/fixtures",
+  "recorded_at": "2026-05-18T00:00:00Z",
+  "expires_at": "2099-12-31",
+  "summary": "focused fixture witness passed",
+  "command": "{command}",
+  "limitations": ["fixture only"],
+  "subject": {subject}
+}}"#,
+                card_id = card.id.0,
             ),
         )
         .map_err(|err| format!("write receipt failed: {err}"))
@@ -7049,6 +7892,86 @@ evidence = "test fixture"
         let _ = fs::remove_dir_all(&root);
 
         assert!(events_checked > 0, "at least one event must be checked");
+        Ok(())
+    }
+
+    /// Mixed-repository inventory baseline (#2227 step 1). The
+    /// `mixed_source_roles` fixture holds production, `#[cfg(test)]`,
+    /// fixture-input, generated, shared/ambiguous, and example seams.
+    /// Complete inventory retains every correctly detected card; role
+    /// classification (step 2) changes the selected view, never evidence
+    /// or detected counts. Vocabulary: production (`src/lib.rs`,
+    /// `src/generated.rs`, `shared/span.rs` via `#[path]`), test-only
+    /// (`src/tested.rs` under `#[cfg(test)]`), fixture input
+    /// (`tests/fixtures/`), example (`examples/`).
+    #[test]
+    fn mixed_source_roles_inventory_retains_every_seam() -> Result<(), String> {
+        let root = fixture_root("mixed_source_roles");
+        let output = analyze(AnalyzeInput {
+            root,
+            scope: Scope::Repo,
+            diff: DiffSource::NoneRepoScan,
+            mode: AnalysisMode::Repo,
+            policy: PolicyMode::Advisory,
+            include_unchanged_tests: true,
+            max_cards: None,
+        })?;
+
+        let mut rows: Vec<String> = output
+            .cards
+            .iter()
+            .map(|card| {
+                format!(
+                    "{} :: {}",
+                    card.site.location.file.to_string_lossy().replace('\\', "/"),
+                    card.operation.family.as_str()
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                "examples/demo.rs :: raw_pointer_write".to_string(),
+                "shared/span.rs :: pointer_arithmetic".to_string(),
+                "src/generated.rs :: get_unchecked".to_string(),
+                "src/lib.rs :: nonnull_unchecked".to_string(),
+                "src/lib.rs :: raw_pointer_deref".to_string(),
+                "src/tested.rs :: raw_pointer_deref".to_string(),
+                "tests/fixtures/byte_input.rs :: raw_pointer_deref".to_string(),
+            ]
+        );
+        // The `#[cfg(test)]` helper seam stays visible: test-only does not
+        // mean suppressed.
+        assert!(
+            output
+                .cards
+                .iter()
+                .any(|card| card.site.location.file.ends_with("src/tested.rs"))
+        );
+        // Role distribution follows the fixture map: production seams in
+        // src/lib.rs, test seams in src/tested.rs and tests/fixtures, the
+        // generated helper, and unknown for the shared include plus the
+        // example. Counts cover every card; production-first never hides.
+        assert_eq!(output.summary.production_cards, 2);
+        assert_eq!(output.summary.test_cards, 2);
+        assert_eq!(output.summary.generated_cards, 1);
+        assert_eq!(output.summary.unknown_cards, 2);
+        assert_eq!(
+            output.summary.production_cards
+                + output.summary.test_cards
+                + output.summary.generated_cards
+                + output.summary.unknown_cards,
+            output.summary.cards
+        );
+        // The `#[path]`-included shared file is inventoried at its real
+        // location, not hidden by its directory name.
+        assert!(
+            output
+                .cards
+                .iter()
+                .any(|card| card.site.location.file.ends_with("shared/span.rs"))
+        );
         Ok(())
     }
 }

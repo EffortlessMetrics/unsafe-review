@@ -232,6 +232,29 @@ hypothesis, build/run-this-first cue, minimal repro cue, and confirmation step.
 Those cues are recipes for external confirmation only; unsafe-review does not
 run them or observe runtime behavior.
 
+When the top card and manual handoff would exceed the GitHub summary's
+750-word budget, `github-summary.md` points to the same card in
+`pr-summary.md` for the full build and reproduction steps. It keeps the
+next action and first confirmation step. Long expressions and file paths
+show both ends, with the full text in the same report. Large
+lists of unscanned paths show counts. For standalone `check` or `repo`
+output, rerun the same command with `--format pr-summary` to see the full
+recipe. If the handoff still exceeds the limit, read the linked manual
+guidance and scope limits before editing.
+Run commands without `--root` from the reviewed repository root. The full
+report retains explicit paths for manual candidates.
+
+If even the required fields cannot fit, the CLI reports the word count
+and stops before writing the summary or bundle. Use `--format pr-summary`
+for a full standalone report or shorten long manual metadata before retrying
+`first-pr`.
+
+The comment planner selects at most one candidate per file and line.
+If a comment exceeds 220 words, the planner removes repeated descriptions
+of the operation and build steps. The structured fields retain the full
+recipe. If the shorter text still exceeds the limit, the card stays in
+`not_selected` and the next candidate can use the slot.
+
 When imported manual candidates are present, the terminal handoff and
 `review-kit.json` also point to `manual-candidates.json`,
 `manual-repair-queue.json`, `tokmd-packets.json`, and copy-only
@@ -972,10 +995,20 @@ code 2: it executes the routed witness command only with the explicit
 default. `--author` is required with `--allow-heavy` because witness receipts
 record who ran the confirmation.
 
+Execution with `--diff` is refused: a card resolved from a saved patch
+cannot be executed because nothing shows the `--root` checkout is the
+reviewed tree. Check out the diff's tree and confirm without `--diff`
+instead. `--dry-run` with `--diff` stays allowed; it executes nothing.
+
 With `--allow-heavy`, `confirm` picks the `--command` override when given,
 otherwise the card's first witness route that carries a command. Cards that
 route only to `human-deep-review` (or carry no routed command) are refused
-before anything executes. The command runs without a shell: leading
+before anything executes. Before starting the child, `confirm` writes the
+command source, program, arguments and any environment assignments to
+standard output. If this preview cannot be written, even because the reader
+closed the pipe, `confirm` exits 2 without starting the child.
+
+The command runs without a shell. Leading
 `VAR=value` or `VAR='value with spaces'` tokens become environment
 assignments and the rest is whitespace-split into argv. The run is killed
 after `--timeout-seconds` (default 600).
@@ -1037,3 +1070,8 @@ review (check flags, diff path, and root). The stderr prefix names the category:
 Advisory policy (the default) always exits 0 when the review completes,
 regardless of findings. Exit 1 only fires when `--policy no-new-debt` is
 explicit and the diff adds or worsens coverage gaps.
+
+If a reader such as `head` closes the report pipe early, the CLI finishes
+the review and preserves its exit code, including exit 1 for a policy
+violation. Other output errors, such as a full disk, return exit 2.
+The pre-execution preview for `confirm --allow-heavy` must always succeed.
