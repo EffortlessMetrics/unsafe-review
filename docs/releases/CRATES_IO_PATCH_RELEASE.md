@@ -100,19 +100,58 @@ below.
 
 Typical sequence:
 
-1. Dispatch `crates-publish` with `dry_run=true` and the target version (e.g.
-   `0.5.0`). The workflow verifies that all three crate versions match each
-   other and the input, then runs `cargo publish --dry-run` for core and
-   `cargo package --list` for cli and the facade. Review the step summary and
-   logs to confirm the file manifests are correct.
-2. Once the dry run is clean, dispatch again with `dry_run=false`. The workflow
-   publishes in dependency order (core first, then cli, then facade) with a
-   sparse-index settle retry loop between crates. A `## crates-publish
-   completed` step summary confirms each crate and version when done.
+1. Prepare the candidate package proof on the exact unpublished source head:
+
+   ```bash
+   python .github/scripts/candidate_package_proof.py \
+     --work-dir <previously-absent-scratch> \
+     --out <package-proof.json> \
+     --manifest-out <approved-candidate-manifest.json> \
+     --expected-sha <40-hex-source-sha> \
+     --expected-version <version>
+   ```
+
+   This builds the three `.crate` archives, resolves them in dependency order
+   through a task-owned source replacement outside the checkout, compiles/tests
+   the extracted packaged sources, installs the extracted facade into a clean
+   prefix (including a space-containing path), and runs negative controls for a
+   deliberately mismatched package version and tampered package source. It does
+   not edit repository manifests or upload anything. The generated candidate
+   manifest records exact archive/content digests and selects the merged source
+   PR, independent reviewer, and required check that the publisher will verify.
+2. Commit the approved manifest and receipts (docs/receipts-only commits do not
+   change package inputs; the publisher re-proves package-input equivalence
+   between the qualified package source and the publish source). Dispatch
+   `crates-publish` with `dry_run=true`, the target `version`,
+   `expected_source_sha` (the current main commit), `manifest_path` (repo-
+   relative), and `manifest_sha256`. The workflow refuses if main advanced,
+   checks out the exact SHA, verifies the source/tree/dependency/lockfile/package
+   inventory/source digests, and reads the live merged-PR independent review
+   and required check evidence. Dry-run never uploads and reports package
+   inventory/content metadata as distinct from a package build/installation
+   proof.
+3. Once the dry run is clean and publication is authorized, dispatch again with
+   `dry_run=false` and the same exact inputs. The single helper
+   `.github/scripts/crates_publish.py` publishes only missing components in
+   core -> CLI -> facade order, verifies any existing version's registry
+   checksum against the approved archive before skipping, polls sparse-index
+   visibility with bounded backoff between components, stops on conflicting or
+   unverifiable content, and checks registry state before retrying an ambiguous
+   upload response. Only all-three matching state produces a complete
+   publication receipt (`## crates-publish completed`). Installed smoke from
+   crates.io remains a separate post-publication check.
+
+The helper's deterministic negative controls run with:
+
+```bash
+python .github/scripts/test_crates_publish.py
+```
 
 The manual sequence below is the break-glass fallback for cases where the
 workflow cannot be dispatched (e.g. network issues, secret unavailability, or
-emergency hotfix from a local clone).
+emergency hotfix from a local clone). It bypasses the helper's candidate and
+resume guard, so it requires an explicit owner decision and must still follow
+the exact approved candidate manifest/content identities.
 
 ## Publish (break-glass manual fallback)
 

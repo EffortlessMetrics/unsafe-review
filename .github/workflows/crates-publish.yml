@@ -6,23 +6,41 @@ name: crates-publish
 # Publication is gated behind explicit workflow_dispatch inputs:
 #
 #   - version (required): the workspace version string to publish.
-#   - dry_run (default true): when true, only package and verify core.
+#   - expected_source_sha (required): exact 40-hex source commit on main whose
+#     package inputs were qualified and approved.
+#   - manifest_path (required): repo-relative candidate manifest recording the
+#     approved package digests and review/check evidence identity.
+#   - manifest_sha256 (required): exact SHA-256 of the approved manifest bytes.
+#   - dry_run (default true): preflight only; never uploads.
 #
-# The workflow must be dispatched from main. Non-dry-run publication
-# requires the CARGO_REGISTRY_TOKEN org secret (selected repositories,
-# EffortlessMetrics org-level) to be available to this repository.
+# The workflow must be dispatched from refs/heads/main and the current main
+# commit must equal expected_source_sha. If main advanced, the dispatch is
+# refused; requalify the new commit and update the manifest reference instead of
+# silently publishing a newer tree.
 #
-# Publish order (dependency-first, sparse-index settle between crates):
-#   1. unsafe-review-core  (published first; others depend on it)
-#   2. unsafe-review-cli   (depends on core; waits for sparse-index settle)
-#   3. unsafe-review       (facade; depends on cli + core)
+# The single implementation is `.github/scripts/crates_publish.py` with
+# deterministic tests in `.github/scripts/test_crates_publish.py`.
 #
-# Dry-run notes:
-#   - core dry-run succeeds standalone.
-#   - cli/facade dry-runs FAIL on registry resolution because the new
-#     core version does not exist on crates.io yet. The dry-run path runs
-#     `cargo package --list` for cli/facade (file verification) instead of
-#     `cargo publish --dry-run`, which is the documented publish-order caveat.
+# It validates the exact source commit/tree, version triple, intra-package
+# dependency versions, lockfile, package inventories/source digests, merged
+# source PR, independent accepted review on the reviewed commit, and the
+# required source check before any upload. Publication is component-state aware
+# (not_published | published_matching_candidate |
+# published_conflicting_or_unverifiable | publication_pending_visibility |
+# failed), resumes missing components in core -> CLI -> facade order only after
+# registry/index visibility is verified with a matching checksum, and writes a
+# complete publication receipt only when all three components match.
+#
+# Dry-run verifies the candidate/manifest and package inventories without
+# upload. Package listing/content metadata is not a package build or
+# installation proof; pre-publication archive build/install evidence lives in
+# the separate candidate package qualification receipt recorded by the
+# manifest. Downstream CLI/facade registry dry-run still waits for core/CLI
+# visibility; that limitation stays explicit.
+#
+# Real publication requires the CARGO_REGISTRY_TOKEN org secret (selected
+# repositories, EffortlessMetrics org-level) to be available to this repository.
+# Missing credentials fail before the credential-bearing upload step.
 #
 # See docs/releases/CRATES_IO_PATCH_RELEASE.md for the full pre-publication
 # checklist.
@@ -34,8 +52,20 @@ on:
         description: "Workspace version to publish (must match crates/*/Cargo.toml)"
         required: true
         type: string
+      expected_source_sha:
+        description: "Exact 40-hex source commit on main whose package inputs were qualified"
+        required: true
+        type: string
+      manifest_path:
+        description: "Repo-relative approved candidate manifest path"
+        required: true
+        type: string
+      manifest_sha256:
+        description: "Exact 64-hex SHA-256 of the approved candidate manifest bytes"
+        required: true
+        type: string
       dry_run:
-        description: "Dry run: package and verify core, do not publish"
+        description: "Dry run: preflight only, never upload"
         required: true
         type: boolean
         default: true
@@ -53,114 +83,78 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@1.98
-
       - name: Validate dispatch inputs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_source_sha }}
+          INPUT_MANIFEST_PATH: ${{ inputs.manifest_path }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "::error::crates-publish must be dispatched from refs/heads/main; got ${GITHUB_REF}"
             exit 1
           fi
-
-      - name: Verify workspace version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          core_ver="$(grep -m1 '^version' crates/unsafe-review-core/Cargo.toml | cut -d'"' -f2)"
-          cli_ver="$(grep -m1 '^version' crates/unsafe-review-cli/Cargo.toml | cut -d'"' -f2)"
-          facade_ver="$(grep -m1 '^version' crates/unsafe-review/Cargo.toml | cut -d'"' -f2)"
-          echo "core=${core_ver}  cli=${cli_ver}  facade=${facade_ver}  input=${INPUT_VERSION}"
-          if [ "${core_ver}" != "${cli_ver}" ] || [ "${core_ver}" != "${facade_ver}" ]; then
-            echo "::error::crate versions are not in sync: core=${core_ver} cli=${cli_ver} facade=${facade_ver}"
+          if ! printf '%s' "$INPUT_EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::expected_source_sha must be an exact 40-hex commit"
             exit 1
           fi
-          if [ "${core_ver}" != "${INPUT_VERSION}" ]; then
-            echo "::error::version input (${INPUT_VERSION}) does not match workspace version (${core_ver})"
+          if ! printf '%s' "$INPUT_MANIFEST_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::manifest_sha256 must be an exact 64-hex SHA-256"
+            exit 1
+          fi
+          if [ -z "$INPUT_MANIFEST_PATH" ]; then
+            echo "::error::manifest_path is required"
+            exit 1
+          fi
+          if [ "${GITHUB_SHA}" != "${INPUT_EXPECTED_SHA}" ]; then
+            echo "::error::main advanced or dispatch commit mismatch: GITHUB_SHA=${GITHUB_SHA} expected=${INPUT_EXPECTED_SHA}; refusing before upload. Requalify the new main commit and update the approved manifest reference."
             exit 1
           fi
 
-      - name: Dry run -- verify core package, list cli and facade files
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.expected_source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.98
+
+      - name: Run candidate-bound publish helper (dry run)
         if: ${{ inputs.dry_run }}
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_source_sha }}
+          INPUT_MANIFEST_PATH: ${{ inputs.manifest_path }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          echo "--- dry-run: cargo publish -p unsafe-review-core --dry-run ---"
-          cargo publish -p unsafe-review-core --locked --dry-run
-          echo "--- dry-run: cargo package -p unsafe-review-cli --list ---"
-          cargo package -p unsafe-review-cli --locked --list
-          echo "--- dry-run: cargo package -p unsafe-review --list ---"
-          cargo package -p unsafe-review --locked --list
-          {
-            echo "## crates-publish dry run"
-            echo
-            echo "- version: \`${INPUT_VERSION}\`"
-            echo "- unsafe-review-core: dry-run publish succeeded (standalone verification)"
-            echo "- unsafe-review-cli: package file list verified (dry-run publish skipped -- registry resolution requires core to be live first)"
-            echo "- unsafe-review (facade): package file list verified (dry-run publish skipped -- registry resolution requires core and cli to be live first)"
-            echo
-            echo "No upload performed. Re-run with dry_run=false to publish."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python .github/scripts/crates_publish.py \
+            --version "$INPUT_VERSION" \
+            --expected-source-sha "$INPUT_EXPECTED_SHA" \
+            --manifest-path "$INPUT_MANIFEST_PATH" \
+            --manifest-sha256 "$INPUT_MANIFEST_SHA256" \
+            --repository "$GITHUB_REPOSITORY" \
+            --dry-run \
+            --receipt-out "$RUNNER_TEMP/crates-publish-receipt.json" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
 
-      - name: Real publish -- core, cli, facade (dependency order, sparse-index settle)
+      - name: Run candidate-bound publish helper (real publication)
         if: ${{ !inputs.dry_run }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_source_sha }}
+          INPUT_MANIFEST_PATH: ${{ inputs.manifest_path }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "::error::CARGO_REGISTRY_TOKEN secret is not configured"
-            exit 1
-          fi
-
-          echo "--- publishing unsafe-review-core ${INPUT_VERSION} ---"
-          cargo publish -p unsafe-review-core --locked
-
-          echo "--- waiting for sparse index to expose unsafe-review-core ${INPUT_VERSION} ---"
-          cli_published=false
-          for attempt in $(seq 1 10); do
-            echo "attempt ${attempt}/10: cargo publish -p unsafe-review-cli --locked"
-            if cargo publish -p unsafe-review-cli --locked; then
-              cli_published=true
-              break
-            fi
-            echo "cli publish failed (sparse index may not yet expose core ${INPUT_VERSION}); sleeping 15 s"
-            sleep 15
-          done
-          if [ "${cli_published}" != "true" ]; then
-            echo "::error::unsafe-review-cli failed to publish after 10 attempts; check that unsafe-review-core ${INPUT_VERSION} is visible on crates.io"
-            exit 1
-          fi
-
-          echo "--- waiting for sparse index to expose unsafe-review-cli ${INPUT_VERSION} ---"
-          facade_published=false
-          for attempt in $(seq 1 10); do
-            echo "attempt ${attempt}/10: cargo publish -p unsafe-review --locked"
-            if cargo publish -p unsafe-review --locked; then
-              facade_published=true
-              break
-            fi
-            echo "facade publish failed (sparse index may not yet expose cli ${INPUT_VERSION}); sleeping 15 s"
-            sleep 15
-          done
-          if [ "${facade_published}" != "true" ]; then
-            echo "::error::unsafe-review (facade) failed to publish after 10 attempts; check that unsafe-review-cli ${INPUT_VERSION} is visible on crates.io"
-            exit 1
-          fi
-
-          {
-            echo "## crates-publish completed"
-            echo
-            echo "- unsafe-review-core \`${INPUT_VERSION}\`: published"
-            echo "- unsafe-review-cli \`${INPUT_VERSION}\`: published"
-            echo "- unsafe-review (facade) \`${INPUT_VERSION}\`: published"
-            echo
-            echo "> Trust boundary: static unsafe contract review only; not memory-safety proof, not UB-free status, not Miri-clean status, and not site-execution proof."
-          } >> "$GITHUB_STEP_SUMMARY"
+          python .github/scripts/crates_publish.py \
+            --version "$INPUT_VERSION" \
+            --expected-source-sha "$INPUT_EXPECTED_SHA" \
+            --manifest-path "$INPUT_MANIFEST_PATH" \
+            --manifest-sha256 "$INPUT_MANIFEST_SHA256" \
+            --repository "$GITHUB_REPOSITORY" \
+            --publish \
+            --receipt-out "$RUNNER_TEMP/crates-publish-receipt.json" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
