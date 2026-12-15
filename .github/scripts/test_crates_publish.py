@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Deterministic negative controls for the crates-publish helper.
 
-All commands, Git history, GitHub evidence, and registry responses are mocked
-at the helper boundary. No network, Cargo upload, credential, or repository
-mutation is performed.
+Publisher controls mock commands, Git history, GitHub evidence, and registry
+responses at the helper boundary; no network, Cargo upload, or credential is
+used. A separate real-Cargo regression builds minimal package archives from
+two commits with identical package inputs to prove they differ because Cargo
+embeds the commit SHA in `.cargo_vcs_info.json`, and that publishing must
+reproduce archives from the exact qualified package source commit.
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -58,10 +63,12 @@ class FakeRunner:
         self.publish_script = {}
         self.registry = None
         self.calls = []
+        self.cwds = []
         self.forbid_publish = False
 
     def run(self, argv, *, cwd: Path, env=None, timeout=600):
         self.calls.append(list(argv))
+        self.cwds.append((list(argv), Path(cwd)))
         if argv[:3] == ["git", "rev-parse", "--verify"]:
             target = argv[3]
             if target.endswith("^{commit}"):
@@ -148,13 +155,16 @@ class FakeGitHub:
             "merge_commit_sha": HEAD,
             "head": {"sha": PR_HEAD},
             "user": {"login": "candidate-author"},
-            "base": {"ref": "main"},
+            "base": {
+                "ref": "main",
+                "repo": {"full_name": "EffortlessMetrics/unsafe-review"},
+            },
         }
         self.reviews = [
             {
                 "id": 101,
                 "state": "APPROVED",
-                "user": {"login": REVIEWER},
+                "user": {"login": REVIEWER, "type": "User"},
                 "commit_id": PR_HEAD,
             }
         ]
@@ -311,11 +321,35 @@ class BaseCase(unittest.TestCase):
         self.runner.listings = self.listings
         self.runner.ancestors[HEAD] = {HEAD, QUALIFIED, PR_HEAD}
         self.github = FakeGitHub()
+        self.qualified_checkout = self.root / "qualified-package-source"
+        self.qualified_checkout.mkdir()
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def context(self, mutate_manifest=None, mutate_runner=None):
+    def fake_archive_verifier(self, *, repo, qualified_source, manifest, version, runner):
+        return {
+            "result": "reproduced_matching_manifest",
+            "qualified_package_source_sha": qualified_source,
+            "qualified_package_source_tree": manifest["qualified_package_source_tree"],
+            "qualified_package_checkout": str(self.qualified_checkout),
+            "temporary_git_worktree": None,
+            "work_dir": None,
+            "toolchain": {
+                "rustc": manifest["toolchain"],
+                "cargo": "cargo 1.98.1 (fixture)",
+            },
+            "archives": {
+                package["name"]: {
+                    "archive_sha256": package["archive_sha256"],
+                    "file_count": package["file_count"],
+                    "matches_manifest": True,
+                }
+                for package in manifest["packages"]
+            },
+        }
+
+    def context(self, mutate_manifest=None, mutate_runner=None, archive_verifier=None):
         if mutate_manifest is not None:
             manifest = copy.deepcopy(self.manifest)
             mutate_manifest(manifest)
@@ -334,6 +368,7 @@ class BaseCase(unittest.TestCase):
             repository="EffortlessMetrics/unsafe-review",
             runner=self.runner,
             github=self.github,
+            archive_verifier=archive_verifier or self.fake_archive_verifier,
         )
 
     def registry(self, initial=None, **kwargs):
@@ -483,6 +518,49 @@ class PreflightControls(BaseCase):
                 with self.assertRaises(MODULE.PreflightError):
                     self.context()
 
+    def test_same_account_independent_review_manifest_refuses(self):
+        def mutate(manifest):
+            manifest["independent_reviewer"] = "candidate-author"
+
+        self.github.reviews = [
+            {
+                "id": 31,
+                "state": "APPROVED",
+                "user": {"login": "candidate-author", "type": "User"},
+                "commit_id": PR_HEAD,
+            }
+        ]
+        with self.assertRaises(MODULE.PreflightError) as caught:
+            self.context(mutate_manifest=mutate)
+        self.assertIn("different from PR author", str(caught.exception))
+        self.assertFalse(
+            any(argv[:2] == ["cargo", "publish"] for argv in self.runner.calls)
+        )
+
+    def test_archive_identity_mismatch_refuses_before_upload(self):
+        def mismatched_verifier(**kwargs):
+            result = self.fake_archive_verifier(**kwargs)
+            result["archives"]["unsafe-review-core"]["archive_sha256"] = "0" * 64
+            return result
+
+        with self.assertRaises(MODULE.PreflightError) as caught:
+            self.context(archive_verifier=mismatched_verifier)
+        self.assertIn("does not match approved manifest", str(caught.exception))
+        self.assertFalse(
+            any(argv[:2] == ["cargo", "publish"] for argv in self.runner.calls)
+        )
+
+        def failing_verifier(**kwargs):
+            raise MODULE.PreflightError(
+                "qualified package source reproduced archive mismatch; refusing before upload"
+            )
+
+        with self.assertRaises(MODULE.PreflightError):
+            self.context(archive_verifier=failing_verifier)
+        self.assertFalse(
+            any(argv[:2] == ["cargo", "publish"] for argv in self.runner.calls)
+        )
+
     def test_failed_required_check_refuses(self):
         self.github.checks[HEAD][0]["conclusion"] = "failure"
         with self.assertRaises(MODULE.PreflightError) as caught:
@@ -534,6 +612,13 @@ class PublishControls(BaseCase):
                 for component in result["components"]
             )
         )
+        publish_cwds = [
+            cwd
+            for argv, cwd in self.runner.cwds
+            if argv[:2] == ["cargo", "publish"]
+        ]
+        self.assertEqual(len(publish_cwds), 3)
+        self.assertTrue(all(cwd == self.qualified_checkout for cwd in publish_cwds))
 
     def test_core_only_partial_skips_core_and_publishes_cli_facade(self):
         core = self.packages[0]
@@ -876,7 +961,8 @@ class PublishControls(BaseCase):
         self.assertFalse(any(argv[:2] == ["cargo", "publish"] for argv in self.runner.calls))
         summary = MODULE.render_summary(context, result, dry_run=True)
         self.assertIn("no upload was performed", summary)
-        self.assertIn("not a package build or installation proof", summary)
+        self.assertIn("reproduced all three approved", summary)
+        self.assertIn("not an installation or consumer proof", summary)
         self.assertNotIn("crates-publish completed", summary)
 
     def test_only_all_three_matching_produces_complete_publication_receipt(self):
@@ -903,6 +989,262 @@ class PublishControls(BaseCase):
             source.index("result = execute_publish("),
             source.index("receipt = build_receipt("),
         )
+
+
+class OfflineCargoRunner(MODULE.CommandRunner):
+    """Real command runner with Cargo network disabled for the fixture test."""
+
+    def run(self, argv, *, cwd: Path, env=None, timeout=600):
+        effective = dict(env or {})
+        effective["CARGO_NET_OFFLINE"] = "true"
+        effective["CARGO_INCREMENTAL"] = "0"
+        return super().run(argv, cwd=cwd, env=effective, timeout=timeout)
+
+
+@unittest.skipUnless(
+    shutil.which("git") and shutil.which("cargo") and shutil.which("rustc"),
+    "requires real git, cargo, and rustc",
+)
+class RealPackagingControls(unittest.TestCase):
+    """Real Cargo packaging across two commits with identical package inputs."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.runner = OfflineCargoRunner()
+        self.worktrees = []
+
+    def tearDown(self):
+        for path in self.worktrees:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(path)],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+        self.temp.cleanup()
+
+    def run_ok(self, argv, cwd=None, env=None):
+        effective = os.environ.copy()
+        if env:
+            effective.update(env)
+        result = subprocess.run(
+            argv,
+            cwd=cwd or self.repo,
+            env=effective,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"command failed: {argv}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        return result.stdout.strip()
+
+    def commit_fixture(self):
+        workspace = (
+            "[workspace]\n"
+            'resolver = "2"\n'
+            'members = ["crates/unsafe-review-core", "crates/unsafe-review-cli", "crates/unsafe-review"]\n'
+        )
+        manifests = {
+            "unsafe-review-core": (
+                '[package]\nname = "unsafe-review-core"\nversion = "0.6.0"\n'
+                'edition = "2021"\nlicense = "MIT"\ndescription = "fixture core"\n'
+            ),
+            "unsafe-review-cli": (
+                '[package]\nname = "unsafe-review-cli"\nversion = "0.6.0"\n'
+                'edition = "2021"\nlicense = "MIT"\ndescription = "fixture cli"\n\n'
+                "[dependencies]\n"
+                'unsafe-review-core = { path = "../unsafe-review-core", version = "0.6.0" }\n'
+            ),
+            "unsafe-review": (
+                '[package]\nname = "unsafe-review"\nversion = "0.6.0"\n'
+                'edition = "2021"\nlicense = "MIT"\ndescription = "fixture facade"\n\n'
+                "[dependencies]\n"
+                'unsafe-review-core = { path = "../unsafe-review-core", version = "0.6.0" }\n'
+                'unsafe-review-cli = { path = "../unsafe-review-cli", version = "0.6.0" }\n'
+            ),
+        }
+        sources = {
+            "unsafe-review-core": 'pub fn core_id() -> &\'static str { "core" }\n',
+            "unsafe-review-cli": (
+                "pub fn cli_id() -> &'static str { unsafe_review_core::core_id() }\n"
+            ),
+            "unsafe-review": (
+                "pub fn facade_id() -> &'static str { unsafe_review_cli::cli_id() }\n"
+            ),
+        }
+        (self.repo / "Cargo.toml").write_text(workspace, encoding="utf-8")
+        for crate in MODULE.PACKAGES:
+            crate_dir = self.repo / "crates" / crate
+            (crate_dir / "src").mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                manifests[crate], encoding="utf-8"
+            )
+            (crate_dir / "src" / "lib.rs").write_text(
+                sources[crate], encoding="utf-8"
+            )
+            (crate_dir / "README.md").write_text(f"# {crate}\n", encoding="utf-8")
+            (crate_dir / "LICENSE-MIT").write_text("MIT\n", encoding="utf-8")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "note.txt").write_text("first\n", encoding="utf-8")
+        self.run_ok(
+            ["cargo", "generate-lockfile", "--offline"], env={"CARGO_NET_OFFLINE": "true"}
+        )
+        self.run_ok(["git", "init", "-q"])
+        self.run_ok(["git", "config", "user.email", "fixture@example.invalid"])
+        self.run_ok(["git", "config", "user.name", "Fixture"])
+        self.run_ok(["git", "add", "-A"])
+        self.run_ok(["git", "commit", "-q", "-m", "qualified package inputs"])
+        qualified = self.run_ok(["git", "rev-parse", "HEAD"])
+        (self.repo / "docs" / "note.txt").write_text("second\n", encoding="utf-8")
+        self.run_ok(["git", "add", "docs/note.txt"])
+        self.run_ok(["git", "commit", "-q", "-m", "docs-only commit"])
+        published = self.run_ok(["git", "rev-parse", "HEAD"])
+        return qualified, published
+
+    def toolchain(self):
+        rustc = self.run_ok(["rustc", "--version"])
+        cargo = self.run_ok(["cargo", "--version"])
+        return rustc, cargo
+
+    def manifest_for(self, observed, qualified, tree, lockfile_sha, rustc_version):
+        dependencies = {
+            "unsafe-review-core": {},
+            "unsafe-review-cli": {"unsafe-review-core": VERSION},
+            "unsafe-review": {
+                "unsafe-review-cli": VERSION,
+                "unsafe-review-core": VERSION,
+            },
+        }
+        return {
+            "schema": MODULE.MANIFEST_SCHEMA,
+            "version": VERSION,
+            "qualified_package_source_sha": qualified,
+            "qualified_package_source_tree": tree,
+            "lockfile_sha256": lockfile_sha,
+            "toolchain": rustc_version,
+            "package_input_paths": list(MODULE.PACKAGE_INPUT_PATHS),
+            "packages": [
+                {
+                    "name": crate,
+                    "version": VERSION,
+                    "archive_sha256": observed[crate]["archive_sha256"],
+                    "file_count": observed[crate]["file_count"],
+                    "list_sha256": observed[crate]["list_sha256"],
+                    "content_sha256": observed[crate]["content_sha256"],
+                    "repo_content_sha256": "0" * 64,
+                    "normalized_manifest_sha256": observed[crate][
+                        "normalized_manifest_sha256"
+                    ],
+                    "dependencies": dependencies[crate],
+                }
+                for crate in MODULE.PACKAGES
+            ],
+            "package_proof_sha256": "0" * 64,
+            "pull_request": 586,
+            "independent_reviewer": REVIEWER,
+            "required_check": REQUIRED_CHECK,
+        }
+
+    def test_real_cargo_archives_differ_across_identical_input_commits_and_reproduce_from_qualified(self):
+        qualified, published = self.commit_fixture()
+        self.assertNotEqual(qualified, published)
+        package_diff = self.run_ok(
+            [
+                "git",
+                "diff",
+                "--name-only",
+                qualified,
+                published,
+                "--",
+                *MODULE.PACKAGE_INPUT_PATHS,
+            ]
+        )
+        self.assertEqual(package_diff, "")
+        qualified_tree = self.run_ok(["git", "rev-parse", f"{qualified}^{{tree}}"])
+        published_tree = self.run_ok(["git", "rev-parse", f"{published}^{{tree}}"])
+        self.assertNotEqual(qualified_tree, published_tree)
+
+        qualified_checkout = self.root / "qualified-checkout"
+        self.worktrees.append(qualified_checkout)
+        self.run_ok(
+            ["git", "worktree", "add", "--detach", str(qualified_checkout), qualified]
+        )
+        rustc_version, _ = self.toolchain()
+        observed_qualified = MODULE.inspect_package_archives(
+            qualified_checkout,
+            version=VERSION,
+            expected_commit=qualified,
+            runner=self.runner,
+            work_dir=self.root / "inspect-qualified",
+        )
+        observed_published = MODULE.inspect_package_archives(
+            self.repo,
+            version=VERSION,
+            expected_commit=published,
+            runner=self.runner,
+            work_dir=self.root / "inspect-published",
+        )
+        for crate in MODULE.PACKAGES:
+            self.assertEqual(
+                observed_qualified[crate]["cargo_vcs_info"]["git"]["sha1"],
+                qualified,
+            )
+            self.assertEqual(
+                observed_published[crate]["cargo_vcs_info"]["git"]["sha1"],
+                published,
+            )
+            self.assertNotEqual(
+                observed_qualified[crate]["archive_sha256"],
+                observed_published[crate]["archive_sha256"],
+                f"{crate} archive must differ when .cargo_vcs_info commit differs",
+            )
+
+        lockfile_sha = MODULE.sha256_file(qualified_checkout / "Cargo.lock")
+        manifest = self.manifest_for(
+            observed_qualified, qualified, qualified_tree, lockfile_sha, rustc_version
+        )
+        reproduction = None
+        try:
+            reproduction = MODULE.reproduce_qualified_archives(
+                repo=self.repo,
+                qualified_source=qualified,
+                manifest=manifest,
+                version=VERSION,
+                runner=self.runner,
+            )
+            for crate in MODULE.PACKAGES:
+                self.assertEqual(
+                    reproduction["archives"][crate]["archive_sha256"],
+                    observed_qualified[crate]["archive_sha256"],
+                )
+                self.assertTrue(
+                    reproduction["archives"][crate]["matches_manifest"]
+                )
+        finally:
+            MODULE.cleanup_archive_reproduction(reproduction, self.repo, self.runner)
+
+        # Simulate the old defect: package from the publish commit while still
+        # expecting the approved archive identities from the qualified commit.
+        buggy_manifest = copy.deepcopy(manifest)
+        buggy_manifest["qualified_package_source_sha"] = published
+        buggy_manifest["qualified_package_source_tree"] = published_tree
+        with self.assertRaises(MODULE.PreflightError) as caught:
+            MODULE.reproduce_qualified_archives(
+                repo=self.repo,
+                qualified_source=published,
+                manifest=buggy_manifest,
+                version=VERSION,
+                runner=self.runner,
+            )
+        self.assertIn("does not match approved manifest", str(caught.exception))
 
 
 class WorkflowContract(unittest.TestCase):

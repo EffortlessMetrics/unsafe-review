@@ -118,18 +118,26 @@ Typical sequence:
    deliberately mismatched package version and tampered package source. It does
    not edit repository manifests or upload anything. The generated candidate
    manifest records exact archive/content digests and selects the merged source
-   PR, independent reviewer, and required check that the publisher will verify.
+   PR, independent non-author reviewer (`APPROVED` review on the exact PR head),
+   and required check that the publisher will verify.
 2. Commit the approved manifest and receipts (docs/receipts-only commits do not
    change package inputs; the publisher re-proves package-input equivalence
-   between the qualified package source and the publish source). Dispatch
-   `crates-publish` with `dry_run=true`, the target `version`,
-   `expected_source_sha` (the current main commit), `manifest_path` (repo-
-   relative), and `manifest_sha256`. The workflow refuses if main advanced,
-   checks out the exact SHA, verifies the source/tree/dependency/lockfile/package
-   inventory/source digests, and reads the live merged-PR independent review
-   and required check evidence. Dry-run never uploads and reports package
-   inventory/content metadata as distinct from a package build/installation
-   proof.
+   between the qualified package source and the publish source). Cargo embeds
+   the source commit in `.cargo_vcs_info.json`, so packaging identical Rust
+   inputs from a different commit yields different archive bytes and checksums.
+   The publisher therefore materializes the exact manifest
+   `qualified_package_source_sha` in a task-owned Git worktree, packages all
+   three `.crate` archives with the approved toolchain, and refuses unless
+   their SHA-256 identities equal the approved manifest before any upload; real
+   uploads run from that exact qualified worktree. Dispatch `crates-publish`
+   with `dry_run=true`, the target `version`, `expected_source_sha` (the
+   current main commit), `manifest_path` (repo-relative), and
+   `manifest_sha256`. The workflow refuses if main advanced, checks out the
+   exact SHA, verifies the source/tree/dependency/lockfile/package
+   inventory/source digests, reads the live merged-PR independent review and
+   required check evidence, and reproduces the approved archive identities.
+   Dry-run never uploads and reports archive identity reproduction as distinct
+   from an installation or consumer proof.
 3. Once the dry run is clean and publication is authorized, dispatch again with
    `dry_run=false` and the same exact inputs. The single helper
    `.github/scripts/crates_publish.py` publishes only missing components in

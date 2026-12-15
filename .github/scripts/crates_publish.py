@@ -5,9 +5,14 @@ This is the single implementation used by `.github/workflows/crates-publish.yml`
 It refuses a candidate unless the exact expected source commit, approved package
 qualification manifest digest, crate versions, intra-workspace dependency
 versions, lockfile, package file inventories/source digests, live merged PR,
-independent review on the reviewed commit, and required check on the exact
-source commit all agree. Publication is component-state aware and resumes only
-when existing registry content matches the approved archive checksums.
+independent non-author APPROVED review on the reviewed commit, and required
+check on the exact source commit all agree. Before any upload it also
+materializes the exact qualified package source commit in a task-owned Git
+worktree, reproduces the three `.crate` archives with Cargo, and verifies their
+SHA-256 identities equal the approved manifest. Publication uploads from that
+qualified package source, binds authorization to the accepted publish source
+commit, and is component-state aware; it resumes only when existing registry
+content matches the approved archive checksums.
 
 It never uses `--no-verify`, never retries an upload blindly for every failure,
 and never treats package listing as an installation proof. No witness, source
@@ -21,8 +26,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -455,12 +463,29 @@ def verify_manifest_and_package_inventory(
     return verified
 
 
+def fetch_reviews(github, pr_number: int) -> list:
+    reviews = []
+    for page in range(1, 11):
+        batch = github.get_json(
+            f"/pulls/{pr_number}/reviews?per_page=100&page={page}"
+        )
+        if not isinstance(batch, list):
+            raise PreflightError("GitHub PR reviews evidence is malformed")
+        reviews.extend(batch)
+        if len(batch) < 100:
+            return reviews
+    raise PreflightError("GitHub PR review pagination exceeds bound")
+
+
 def verify_github_evidence(
     repo: Path,
     expected_sha: str,
     manifest: dict,
     github,
     runner,
+    *,
+    repository: str,
+    version: str,
 ) -> dict:
     history = run_checked(
         runner, ["git", "rev-parse", "HEAD^{tree}"], cwd=repo
@@ -494,9 +519,19 @@ def verify_github_evidence(
             raise PreflightError("source PR author login is unavailable")
         if str(pull.get("base", {}).get("ref") or "") != "main":
             raise PreflightError("source PR base is not main")
-        reviews = github.get_json(f"/pulls/{pr_number}/reviews?per_page=100")
-        if not isinstance(reviews, list):
-            raise PreflightError("GitHub PR reviews evidence is malformed")
+        base_repo = str(pull.get("base", {}).get("repo", {}).get("full_name") or "")
+        if base_repo and base_repo.lower() != repository.lower():
+            raise PreflightError("source PR repository does not match publish repository")
+        pr_tree = run_checked(
+            runner, ["git", "rev-parse", f"{pr_head}^{{tree}}"], cwd=repo
+        ).stdout.strip().lower()
+        if not SHA1_RE.fullmatch(pr_tree):
+            raise PreflightError("source PR head tree is unavailable")
+        reviews = fetch_reviews(github, pr_number)
+        if reviewer.lower() == author.lower():
+            raise PreflightError(
+                "independent review requires independent_reviewer different from PR author"
+            )
         approved = []
         for entry in reviews:
             if not isinstance(entry, dict):
@@ -505,6 +540,7 @@ def verify_github_evidence(
             if (
                 login.lower() == reviewer.lower()
                 and login.lower() != author.lower()
+                and entry.get("user", {}).get("type") == "User"
                 and entry.get("state") == "APPROVED"
                 and str(entry.get("commit_id") or "").lower() == pr_head
             ):
@@ -514,6 +550,13 @@ def verify_github_evidence(
                 f"no accepted independent APPROVED review by {reviewer} on exact PR head {pr_head}; "
                 "candidate-authored or stale review does not admit publication"
             )
+        reviewed = max(
+            approved,
+            key=lambda entry: (
+                str(entry.get("submitted_at") or ""),
+                int(entry.get("id") or 0),
+            ),
+        )
 
         def check_success(sha: str) -> dict:
             query = urllib.parse.urlencode(
@@ -567,11 +610,11 @@ def verify_github_evidence(
     verify_commit_and_equivalence(merge_commit, "merged PR commit")
     pr_head_check = check_success(pr_head)
     publish_check = check_success(expected_sha)
-    reviewed = approved[-1]
     return {
         "pull_request": pr_number,
         "pr_author": author,
         "pr_head_sha": pr_head,
+        "pr_head_tree": pr_tree,
         "merge_commit_sha": merge_commit,
         "independent_reviewer": reviewer,
         "review_id": reviewed.get("id"),
@@ -584,6 +627,313 @@ def verify_github_evidence(
     }
 
 
+def canonical_content_sha256(root: Path, names: list[str]) -> str:
+    lines = []
+    for name in sorted(names):
+        path = root / name
+        if path.is_file():
+            lines.append(f"{name}\0{sha256_file(path)}\n")
+    return sha256_bytes("".join(lines).encode("utf-8"))
+
+
+def extract_archive(archive: Path, destination: Path, expected_root: str) -> Path:
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar.getmembers():
+                name = member.name
+                if not name:
+                    continue
+                parts = Path(name).parts
+                if Path(name).is_absolute() or ".." in parts:
+                    raise PreflightError(
+                        f"unsafe archive member path in {archive}: {name}"
+                    )
+            tar.extractall(destination, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        raise PreflightError(f"cannot extract package archive {archive}: {error}") from error
+    package_dir = destination / expected_root
+    if not package_dir.is_dir():
+        raise PreflightError(
+            f"archive {archive} does not contain expected root {expected_root}"
+        )
+    return package_dir
+
+
+def write_cargo_checksum(package_dir: Path, archive_sha256: str) -> None:
+    files = {}
+    for path in sorted(package_dir.rglob("*")):
+        if path.is_file() and path.name != ".cargo-checksum.json":
+            files[path.relative_to(package_dir).as_posix()] = sha256_file(path)
+    (package_dir / ".cargo-checksum.json").write_text(
+        json.dumps(
+            {"files": files, "package": archive_sha256}, separators=(",", ":")
+        ),
+        encoding="utf-8",
+    )
+
+
+def write_vendor_config(path: Path, vendor_dir: Path) -> None:
+    quoted = json.dumps(vendor_dir.resolve().as_posix())
+    path.write_text(
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n"
+        "[source.vendored-sources]\n"
+        f"directory = {quoted}\n",
+        encoding="utf-8",
+    )
+
+
+def inspect_package_archives(
+    checkout: Path,
+    *,
+    version: str,
+    expected_commit: str,
+    runner,
+    work_dir: Path,
+) -> dict:
+    archives_dir = work_dir / "archives"
+    stage_dir = work_dir / "stage"
+    vendor_dir = work_dir / "vendor"
+    target_package = work_dir / "target-package"
+    for directory in (archives_dir, stage_dir, vendor_dir, target_package):
+        directory.mkdir(parents=True, exist_ok=True)
+    config_path = work_dir / "cargo-config.toml"
+    run_checked(
+        runner,
+        ["cargo", "vendor", "--locked", str(vendor_dir)],
+        cwd=checkout,
+        env={"CARGO_TARGET_DIR": str(work_dir / "target-vendor")},
+    )
+    write_vendor_config(config_path, vendor_dir)
+    observed = {}
+    for crate in PACKAGES:
+        run_checked(
+            runner,
+            [
+                "cargo",
+                "package",
+                "-p",
+                crate,
+                "--locked",
+                "--offline",
+                "--config",
+                str(config_path),
+            ],
+            cwd=checkout,
+            env={"CARGO_TARGET_DIR": str(target_package)},
+        )
+        built_archive = target_package / "package" / f"{crate}-{version}.crate"
+        if not built_archive.is_file():
+            raise PreflightError(
+                f"qualified package source {expected_commit} did not produce {built_archive}"
+            )
+        archive = archives_dir / built_archive.name
+        shutil.copy2(built_archive, archive)
+        archive_sha = sha256_file(archive)
+        package_dir = extract_archive(archive, stage_dir, f"{crate}-{version}")
+        vendor_package_dir = extract_archive(
+            archive, vendor_dir, f"{crate}-{version}"
+        )
+        write_cargo_checksum(vendor_package_dir, archive_sha)
+
+        files = sorted(
+            path.relative_to(package_dir).as_posix()
+            for path in package_dir.rglob("*")
+            if path.is_file()
+        )
+        vcs_info_path = package_dir / ".cargo_vcs_info.json"
+        try:
+            vcs_info = json.loads(vcs_info_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise PreflightError(
+                f"{crate} archive has no valid .cargo_vcs_info.json: {error}"
+            ) from error
+        git_info = vcs_info.get("git", {}) if isinstance(vcs_info, dict) else {}
+        if (
+            git_info.get("sha1") != expected_commit
+            or git_info.get("dirty", False) is not False
+        ):
+            raise PreflightError(
+                f"{crate} archive cargo_vcs_info does not bind clean qualified "
+                f"commit {expected_commit}: {vcs_info}"
+            )
+        observed[crate] = {
+            "name": crate,
+            "version": version,
+            "archive_sha256": archive_sha,
+            "file_count": len(files),
+            "list_sha256": canonical_names_sha256(files),
+            "content_sha256": canonical_content_sha256(package_dir, files),
+            "normalized_manifest_sha256": sha256_file(package_dir / "Cargo.toml"),
+            "cargo_vcs_info": vcs_info,
+        }
+    return observed
+
+
+def build_package_archives(
+    checkout: Path,
+    *,
+    version: str,
+    expected_commit: str,
+    manifest: dict,
+    runner,
+    work_dir: Path,
+) -> dict:
+    observed = inspect_package_archives(
+        checkout,
+        version=version,
+        expected_commit=expected_commit,
+        runner=runner,
+        work_dir=work_dir,
+    )
+    manifest_packages = {
+        item.get("name"): item
+        for item in manifest.get("packages", [])
+        if isinstance(item, dict)
+    }
+    verified = {}
+    for crate in PACKAGES:
+        item = manifest_packages.get(crate)
+        if not isinstance(item, dict):
+            raise PreflightError(f"manifest is missing package entry for {crate}")
+        package = observed[crate]
+        approved_archive = str(item.get("archive_sha256") or "").lower()
+        if package["archive_sha256"] != approved_archive:
+            raise PreflightError(
+                f"qualified package source {expected_commit} reproduced {crate} "
+                f"archive SHA-256 {package['archive_sha256']}, which does not match "
+                f"approved manifest {approved_archive}; refusing before upload"
+            )
+        if (
+            package["file_count"] != item.get("file_count")
+            or package["list_sha256"]
+            != str(item.get("list_sha256") or "").lower()
+            or package["content_sha256"]
+            != str(item.get("content_sha256") or "").lower()
+            or package["normalized_manifest_sha256"]
+            != str(item.get("normalized_manifest_sha256") or "").lower()
+        ):
+            raise PreflightError(
+                f"{crate} reproduced archive metadata does not match approved manifest"
+            )
+        verified[crate] = {
+            "archive_sha256": package["archive_sha256"],
+            "file_count": package["file_count"],
+            "matches_manifest": True,
+        }
+    return verified
+
+
+def reproduce_qualified_archives(
+    *,
+    repo: Path,
+    qualified_source: str,
+    manifest: dict,
+    version: str,
+    runner,
+) -> dict:
+    qualified_source = qualified_source.lower()
+    if not SHA1_RE.fullmatch(qualified_source):
+        raise PreflightError("qualified package source is not a full commit SHA")
+    expected_tree = str(manifest.get("qualified_package_source_tree") or "").lower()
+    approved_toolchain = manifest.get("toolchain")
+    if not isinstance(approved_toolchain, str) or not approved_toolchain.strip():
+        raise PreflightError("manifest toolchain is required")
+    work_root = Path(tempfile.mkdtemp(prefix="unsafe-review-qualified-package-"))
+    checkout = work_root / "source"
+    try:
+        run_checked(
+            runner,
+            ["git", "worktree", "add", "--detach", str(checkout), qualified_source],
+            cwd=repo,
+        )
+        head = run_checked(runner, ["git", "rev-parse", "HEAD"], cwd=checkout).stdout.strip().lower()
+        if head != qualified_source:
+            raise PreflightError(
+                f"qualified package worktree HEAD {head} does not match {qualified_source}"
+            )
+        tree = run_checked(
+            runner, ["git", "rev-parse", "HEAD^{tree}"], cwd=checkout
+        ).stdout.strip().lower()
+        if tree != expected_tree:
+            raise PreflightError(
+                f"qualified package source tree {tree} does not match manifest {expected_tree}"
+            )
+        status = run_checked(
+            runner, ["git", "status", "--porcelain"], cwd=checkout
+        ).stdout.strip()
+        if status:
+            raise PreflightError("qualified package worktree is dirty; refusing mixed archive input")
+        expected_lock = str(manifest.get("lockfile_sha256") or "").lower()
+        actual_lock = sha256_file(checkout / "Cargo.lock")
+        if actual_lock != expected_lock:
+            raise PreflightError(
+                f"qualified package source Cargo.lock digest {actual_lock} does not match manifest {expected_lock}"
+            )
+        rustc_version = run_checked(
+            runner, ["rustc", "--version"], cwd=checkout
+        ).stdout.strip()
+        if rustc_version != approved_toolchain:
+            raise PreflightError(
+                f"qualified package reproduction requires toolchain {approved_toolchain!r}; got {rustc_version!r}"
+            )
+        cargo_version = run_checked(
+            runner, ["cargo", "--version"], cwd=checkout
+        ).stdout.strip()
+        rustc_version_part = approved_toolchain.split()[1] if len(approved_toolchain.split()) > 1 else ""
+        cargo_version_part = cargo_version.split()[1] if len(cargo_version.split()) > 1 else ""
+        if not rustc_version_part or cargo_version_part != rustc_version_part:
+            raise PreflightError(
+                f"cargo version {cargo_version!r} does not match approved toolchain {approved_toolchain!r}"
+            )
+        archives = build_package_archives(
+            checkout,
+            version=version,
+            expected_commit=qualified_source,
+            manifest=manifest,
+            runner=runner,
+            work_dir=work_root / "work",
+        )
+        return {
+            "result": "reproduced_matching_manifest",
+            "qualified_package_source_sha": qualified_source,
+            "qualified_package_source_tree": tree,
+            "qualified_package_checkout": str(checkout),
+            "temporary_git_worktree": str(checkout),
+            "work_dir": str(work_root),
+            "toolchain": {"rustc": rustc_version, "cargo": cargo_version},
+            "archives": archives,
+        }
+    except Exception:
+        try:
+            runner.run(
+                ["git", "worktree", "remove", "--force", str(checkout)], cwd=repo
+            )
+        except Exception:
+            pass
+        shutil.rmtree(work_root, ignore_errors=True)
+        raise
+
+
+def cleanup_archive_reproduction(reproduction: dict | None, repo: Path, runner=None) -> None:
+    if not isinstance(reproduction, dict):
+        return
+    worktree = reproduction.get("temporary_git_worktree")
+    work_dir = reproduction.get("work_dir")
+    if not worktree and not work_dir:
+        return
+    runner = runner or CommandRunner()
+    if worktree:
+        try:
+            runner.run(
+                ["git", "worktree", "remove", "--force", str(worktree)], cwd=repo
+            )
+        except Exception:
+            pass
+    if work_dir:
+        shutil.rmtree(str(work_dir), ignore_errors=True)
+
+
 def preflight(
     *,
     repo: Path,
@@ -594,6 +944,7 @@ def preflight(
     repository: str,
     runner=None,
     github=None,
+    archive_verifier=None,
 ) -> dict:
     runner = runner or CommandRunner()
     github = github or GitHubClient(repository)
@@ -638,11 +989,55 @@ def preflight(
         raise PreflightError(
             "manifest package_input_paths does not name the full approved package input set"
         )
+    if not isinstance(manifest.get("toolchain"), str) or not manifest["toolchain"].strip():
+        raise PreflightError("manifest toolchain is required")
     identities = verify_repository_inputs(repo, expected_sha, manifest, version, runner)
     packages = verify_manifest_and_package_inventory(repo, manifest, version, runner)
     evidence = verify_github_evidence(
-        repo, expected_sha, manifest, github, runner
+        repo,
+        expected_sha,
+        manifest,
+        github,
+        runner,
+        repository=repository,
+        version=version,
     )
+    reproduc = archive_verifier or reproduce_qualified_archives
+    try:
+        reproduction = reproduc(
+            repo=repo,
+            qualified_source=identities["qualified_package_source_sha"],
+            manifest=manifest,
+            version=version,
+            runner=runner,
+        )
+        if (
+            not isinstance(reproduction, dict)
+            or reproduction.get("result") != "reproduced_matching_manifest"
+            or not reproduction.get("qualified_package_checkout")
+        ):
+            raise PreflightError(
+                "qualified package archive reproduction did not return a verified checkout"
+            )
+        reproduced_archives = reproduction.get("archives")
+        if not isinstance(reproduced_archives, dict):
+            raise PreflightError("qualified package archive reproduction metadata is missing")
+        for crate in PACKAGES:
+            entry = reproduced_archives.get(crate)
+            if (
+                not isinstance(entry, dict)
+                or entry.get("matches_manifest") is not True
+                or str(entry.get("archive_sha256") or "").lower()
+                != packages[crate]["archive_sha256"]
+            ):
+                raise PreflightError(
+                    f"qualified package archive reproduction for {crate} does not match approved manifest"
+                )
+    except Exception:
+        cleanup_archive_reproduction(
+            locals().get("reproduction"), repo, runner
+        )
+        raise
     return {
         "manifest": manifest,
         "manifest_path": str(manifest_path),
@@ -652,6 +1047,7 @@ def preflight(
         "identities": identities,
         "packages": packages,
         "evidence": evidence,
+        "archive_reproduction": reproduction,
     }
 
 
@@ -790,9 +1186,21 @@ def execute_publish(
 ) -> dict:
     runner = runner or CommandRunner()
     repo = repo or Path.cwd()
+    reproduction = context.get("archive_reproduction") or {}
+    qualified_checkout = reproduction.get("qualified_package_checkout")
+    if not isinstance(qualified_checkout, str) or not qualified_checkout:
+        raise PublishError(
+            "preflight did not provide the verified qualified package source checkout",
+            classification="missing_archive_reproduction",
+        )
+    publish_repo = Path(qualified_checkout)
     effective_env = dict(os.environ)
     if env:
         effective_env.update(env)
+    if reproduction.get("work_dir"):
+        effective_env["CARGO_TARGET_DIR"] = str(
+            Path(reproduction["work_dir"]) / "target-publish"
+        )
     packages = [context["packages"][name] for name in PACKAGES]
     states: dict[str, str] = {}
     details: dict[str, dict | None] = {}
@@ -878,7 +1286,7 @@ def execute_publish(
         while True:
             result = runner.run(
                 ["cargo", "publish", "-p", name, "--locked"],
-                cwd=repo,
+                cwd=publish_repo,
                 env=effective_env,
             )
             if result.returncode == 0:
@@ -1071,6 +1479,22 @@ def execute_publish(
     }
 
 
+def public_archive_reproduction(context: dict) -> dict | None:
+    reproduction = context.get("archive_reproduction")
+    if not isinstance(reproduction, dict):
+        return None
+    return {
+        key: value
+        for key, value in reproduction.items()
+        if key
+        not in (
+            "qualified_package_checkout",
+            "temporary_git_worktree",
+            "work_dir",
+        )
+    }
+
+
 def build_receipt(context: dict, publish_result: dict) -> dict:
     record = {
         "schema": "unsafe-review/crates-publish-receipt/v1",
@@ -1081,6 +1505,7 @@ def build_receipt(context: dict, publish_result: dict) -> dict:
         "manifest_sha256": context["manifest_sha256"],
         "identities": context["identities"],
         "evidence": context["evidence"],
+        "archive_reproduction": public_archive_reproduction(context),
         "packages": context["packages"],
         "published": publish_result,
         "claim_boundary": "Receiver-side publication state for the exact approved package archives; not a safety, UB-free, Miri-clean, site-execution, calibrated-accuracy, or installed-compatibility proof.",
@@ -1098,16 +1523,18 @@ def render_summary(context: dict, result: dict, *, dry_run: bool) -> str:
             f"- publish source: `{context['identities']['publish_source_sha']}`",
             f"- qualified package source: `{context['identities']['qualified_package_source_sha']}`",
             f"- manifest SHA-256: `{context['manifest_sha256']}`",
-            f"- independent review: PR #{context['evidence']['pull_request']} by "
+            f"- independent APPROVED review: PR #{context['evidence']['pull_request']} by "
             f"`{context['evidence']['independent_reviewer']}` on "
             f"`{context['evidence']['pr_head_sha']}`",
             f"- required check: `{context['evidence']['required_check']}` passed on "
             f"`{context['identities']['publish_source_sha']}`",
             "- package file inventories and source content digests matched the approved manifest.",
+            "- Cargo packaged the exact qualified package source worktree and reproduced all "
+            "three approved `.crate` archive SHA-256 identities before any upload.",
             "- no upload was performed.",
             "",
-            "> Package listing/content metadata verification is not a package build or installation proof; "
-            "staged archive build/install evidence is the separate candidate package qualification receipt.",
+            "> Staged archive identity reproduction is not an installation or consumer proof; "
+            "the separate installed qualification receipt covers installed behavior.",
             "",
             "| Component | Registry state |",
             "| --- | --- |",
@@ -1156,6 +1583,7 @@ def main() -> int:
     parser.add_argument("--visibility-delay", type=float, default=15.0)
     args = parser.parse_args()
     dry_run = not args.publish
+    reproduction = None
 
     try:
         context = preflight(
@@ -1166,6 +1594,7 @@ def main() -> int:
             version=args.version,
             repository=args.repository,
         )
+        reproduction = context.get("archive_reproduction")
         result = execute_publish(
             context,
             registry=RegistryClient(),
@@ -1200,6 +1629,10 @@ def main() -> int:
                 file=sys.stderr,
             )
         return 1
+    finally:
+        cleanup_archive_reproduction(
+            reproduction, args.repo_root.resolve(), CommandRunner()
+        )
 
 
 if __name__ == "__main__":

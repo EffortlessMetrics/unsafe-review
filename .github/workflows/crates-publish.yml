@@ -23,20 +23,28 @@ name: crates-publish
 #
 # It validates the exact source commit/tree, version triple, intra-package
 # dependency versions, lockfile, package inventories/source digests, merged
-# source PR, independent accepted review on the reviewed commit, and the
-# required source check before any upload. Publication is component-state aware
-# (not_published | published_matching_candidate |
-# published_conflicting_or_unverifiable | publication_pending_visibility |
-# failed), resumes missing components in core -> CLI -> facade order only after
-# registry/index visibility is verified with a matching checksum, and writes a
-# complete publication receipt only when all three components match.
+# source PR, independent non-author APPROVED review on the reviewed commit, and
+# the required source check before any upload.
+# Before any upload it also materializes the exact qualified package source
+# commit in a task-owned Git worktree, packages all three `.crate` archives with
+# the approved Rust toolchain, and refuses unless their SHA-256 identities match
+# the approved manifest (Cargo embeds the package source commit in
+# `.cargo_vcs_info.json`, so packaging from a different commit changes the
+# archive). Authorization remains bound to the accepted publish source commit
+# while uploads run from the exact reproduced qualified package source worktree.
+# Publication is component-state aware (not_published |
+# published_matching_candidate | published_conflicting_or_unverifiable |
+# publication_pending_visibility | failed), resumes missing components in
+# core -> CLI -> facade order only after registry/index visibility is verified
+# with a matching checksum, and writes a complete publication receipt only when
+# all three components match.
 #
-# Dry-run verifies the candidate/manifest and package inventories without
-# upload. Package listing/content metadata is not a package build or
-# installation proof; pre-publication archive build/install evidence lives in
-# the separate candidate package qualification receipt recorded by the
-# manifest. Downstream CLI/facade registry dry-run still waits for core/CLI
-# visibility; that limitation stays explicit.
+# Dry-run verifies the candidate/manifest, package inventories, and exact
+# reproduced `.crate` archive SHA-256 identities without upload. Archive
+# identity reproduction is not an installation or consumer proof; pre-publication
+# archive build/install evidence lives in the separate candidate package
+# qualification receipt recorded by the manifest. Downstream CLI/facade registry
+# dry-run still waits for core/CLI visibility; that limitation stays explicit.
 #
 # Real publication requires the CARGO_REGISTRY_TOKEN org secret (selected
 # repositories, EffortlessMetrics org-level) to be available to this repository.
