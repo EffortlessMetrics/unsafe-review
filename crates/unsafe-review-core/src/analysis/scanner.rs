@@ -1,6 +1,9 @@
 use super::atomic_pointer_state::is_atomic_pointer_state_transition;
 use super::copy_operation::{copy_operation_family, is_incomplete_multiline_copy};
-use super::ffi_boundary::ffi_boundary_applicability;
+use super::ffi_boundary::{
+    ExternStaticNames, extern_static_use_family, ffi_boundary_applicability,
+    local_static_mut_use_family,
+};
 use super::maybeuninit_operation::maybeuninit_operation_family;
 use super::nonnull_operation::nonnull_operation_family;
 use super::slice_operation::slice_operation_family;
@@ -11,6 +14,7 @@ use super::transmute_operation::{
     is_incomplete_multiline_transmute, is_incomplete_multiline_transmute_copy,
     transmute_operation_family,
 };
+use super::union_field::{UnionDeclarations, union_declarations, union_field_use_family};
 use super::unsafe_impl::{parse_impl_owner, parse_impl_trait_name};
 use super::unwrap_operation::unwrap_operation_family;
 use super::utf8_operation::utf8_operation_family;
@@ -21,6 +25,7 @@ use crate::input::diff::DiffIndex;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+pub(super) mod disposition;
 mod fallback_scan;
 mod file_scan;
 mod item_names;
@@ -30,10 +35,11 @@ mod js_shared_byte_source;
 mod owner_context;
 mod panic_from_safe_js;
 mod scan_site;
+pub(super) mod source_role;
 mod syntax_scan;
 pub(crate) mod text_detection;
 
-use self::item_names::{parse_fn_name, parse_mod_name, parse_trait_name};
+use self::item_names::{parse_fn_name, parse_mod_name, parse_static_decl, parse_trait_name};
 #[cfg(test)]
 use self::owner_context::find_owner_declaration_index;
 use self::owner_context::{
@@ -41,15 +47,43 @@ use self::owner_context::{
 };
 use self::text_detection::{LineCommentState, line_for_text_detection};
 
+/// Local selection must not renumber a later finding in the same file.
+/// Retain earlier identities until the normal card counter has seen them.
+/// Only review sites may receive evidence, policy, tasks or output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteSelection {
+    Review,
+    IdentityOnly,
+}
+
+fn site_selection(
+    diff: Option<&DiffIndex>,
+    path: &std::path::Path,
+    selected: bool,
+) -> Option<SiteSelection> {
+    if selected {
+        Some(SiteSelection::Review)
+    } else if diff.is_some_and(|d| d.local_owners.contains_key(path)) {
+        Some(SiteSelection::IdentityOnly)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScannedSite {
+    pub(crate) selection: SiteSelection,
     pub(crate) site: UnsafeSite,
     pub(crate) operation: UnsafeOperation,
     pub(crate) context_before: Vec<String>,
     pub(crate) context_after: Vec<String>,
+    /// `(callee, feature)` when this site is an `UnsafeFnCall` to a
+    /// same-file callee declared with a single-feature
+    /// `#[target_feature(enable = "<feature>")]` attribute.
+    pub(crate) callee_target_feature: Option<(String, String)>,
 }
 
-pub(crate) use self::file_scan::scan_file;
+pub(crate) use self::file_scan::{FileScanResult, scan_file, scan_text};
 
 fn contains_any(line: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| line.contains(needle))
@@ -73,6 +107,18 @@ fn context_slice(lines: &[&str], start: usize, end: usize) -> Vec<String> {
 }
 
 fn detect_site(line: &str) -> Option<(UnsafeSiteKind, OperationFamily)> {
+    detect_site_with_nonnull(line, true)
+}
+
+/// Shared text detector with the `NonNullUnchecked` rule optionally
+/// disabled. The syntax-first dispatcher uses this to re-detect a line whose
+/// structural disposition is a `NonNullUnchecked` clean miss, so the text
+/// path can neither resurrect the rejected family nor drop the real card
+/// (usually `UnsafeFnCall`) for that line.
+fn detect_site_with_nonnull(
+    line: &str,
+    apply_nonnull_rule: bool,
+) -> Option<(UnsafeSiteKind, OperationFamily)> {
     if line.contains("unsafe impl") {
         return Some(match parse_impl_trait_name(line).as_deref() {
             Some("Send") => (
@@ -160,7 +206,7 @@ fn detect_site(line: &str) -> Option<(UnsafeSiteKind, OperationFamily)> {
     if contains_call_name(line, "get_unchecked") || contains_call_name(line, "get_unchecked_mut") {
         return Some((UnsafeSiteKind::Operation, OperationFamily::GetUnchecked));
     }
-    if let Some(family) = nonnull_operation_family(line) {
+    if apply_nonnull_rule && let Some(family) = nonnull_operation_family(line) {
         return Some((UnsafeSiteKind::Operation, family));
     }
     if contains_call_name(line, "new_unchecked") {
@@ -263,6 +309,33 @@ fn is_extern_boundary(line: &str) -> bool {
         || trimmed.starts_with("extern {")
 }
 
+/// Recognizes an extern block header, with optional outer attributes and
+/// `unsafe`. The text after the optional ABI must be empty or start with
+/// `{`. This rejects `extern "C" fn` items and `extern "C" fn()` pointer
+/// statics, which are not block headers.
+fn is_extern_block_header(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    while rest.starts_with("#[") {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        rest = rest[end + 1..].trim_start();
+    }
+    let rest = rest.strip_prefix("unsafe").map_or(rest, str::trim_start);
+    let Some(after_extern) = rest.strip_prefix("extern") else {
+        return false;
+    };
+    let after_abi = after_extern.trim_start();
+    let tail = match after_abi.strip_prefix('"') {
+        Some(quoted) => match quoted.split_once('"') {
+            Some((_abi, tail)) => tail.trim_start(),
+            None => return false,
+        },
+        None => after_abi,
+    };
+    tail.is_empty() || tail.starts_with('{')
+}
+
 fn extern_fn_names(lines: &[&str]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut in_extern = false;
@@ -286,7 +359,7 @@ fn extern_fn_names(lines: &[&str]) -> BTreeSet<String> {
         {
             module_stack.push((module_name, brace_depth + 1));
         }
-        if is_extern_boundary(trimmed) {
+        if is_extern_block_header(trimmed) {
             in_extern = true;
         }
         if in_extern {
@@ -300,6 +373,164 @@ fn extern_fn_names(lines: &[&str]) -> BTreeSet<String> {
         brace_depth = update_brace_depth(trimmed, brace_depth);
     }
     names
+}
+
+fn extern_static_names(lines: &[&str]) -> ExternStaticNames {
+    let mut statics = ExternStaticNames::default();
+    let mut in_extern = false;
+    let mut module_stack: Vec<(String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut state = LineCommentState::default();
+    for raw in lines {
+        let detection_line = line_for_text_detection(raw, &mut state);
+        let trimmed = detection_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        while module_stack
+            .last()
+            .is_some_and(|(_name, depth)| brace_depth < *depth)
+        {
+            module_stack.pop();
+        }
+        if trimmed.contains('{')
+            && let Some(module_name) = parse_mod_name(trimmed)
+        {
+            module_stack.push((module_name, brace_depth + 1));
+        }
+        if is_extern_block_header(trimmed) {
+            in_extern = true;
+        }
+        if in_extern {
+            if let Some((name, is_mut)) = parse_static_decl(trimmed) {
+                let target = if is_mut {
+                    &mut statics.mutable
+                } else {
+                    &mut statics.immutable
+                };
+                insert_extern_call_paths(target, &module_stack, &name);
+            }
+            if trimmed.contains('}') {
+                in_extern = false;
+            }
+        }
+        brace_depth = update_brace_depth(trimmed, brace_depth);
+    }
+    statics
+}
+
+/// File-local (non-extern) `static mut` item names in this file. Entries
+/// carry the same bare and module-qualified spellings as extern fn names.
+/// Immutable file-local statics are not collected: reading a `Sync` static
+/// is not sound data-race freedom evidence, so those uses stay unrouted.
+fn static_mut_names(lines: &[&str]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut in_extern = false;
+    let mut module_stack: Vec<(String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut state = LineCommentState::default();
+    for raw in lines {
+        let detection_line = line_for_text_detection(raw, &mut state);
+        let trimmed = detection_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        while module_stack
+            .last()
+            .is_some_and(|(_name, depth)| brace_depth < *depth)
+        {
+            module_stack.pop();
+        }
+        if trimmed.contains('{')
+            && let Some(module_name) = parse_mod_name(trimmed)
+        {
+            module_stack.push((module_name, brace_depth + 1));
+        }
+        if is_extern_block_header(trimmed) {
+            in_extern = true;
+        }
+        if in_extern {
+            if trimmed.contains('}') {
+                in_extern = false;
+            }
+        } else if let Some((name, true)) = parse_static_decl(trimmed) {
+            insert_extern_call_paths(&mut names, &module_stack, &name);
+        }
+        brace_depth = update_brace_depth(trimmed, brace_depth);
+    }
+    names
+}
+
+/// Safe binding names introduced before `start` in the enclosing fn scope:
+/// `let` bindings and fn parameters. A bare extern-static spelling hidden
+/// by one of these names is a use of the safe binding, not the static.
+fn shadowed_local_names(source: &str, start: usize) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let prefix = &source[..start.min(source.len())];
+    let scope_start = prefix.rfind("fn ").unwrap_or(0);
+    let scope = &prefix[scope_start..];
+    // Fn parameters live in the parenthesised segment after `fn ` and any
+    // generic parameter list; nested fn-pointer types carry their own
+    // parentheses, so the close must be matched by depth.
+    let params_search = match scope.find('>') {
+        Some(gt) if scope[..gt].contains('<') => &scope[gt + 1..],
+        _ => scope,
+    };
+    if let Some(paren) = params_search.find('(')
+        && let Some(close) = matching_close_paren(params_search, paren)
+    {
+        for param in params_search[paren + 1..close].split(',') {
+            let Some((binding, _ty)) = param.split_once(':') else {
+                continue;
+            };
+            let binding = binding
+                .trim()
+                .trim_start_matches("mut ")
+                .trim()
+                .trim_start_matches('&')
+                .trim()
+                .trim_start_matches("mut ")
+                .trim();
+            if !binding.is_empty()
+                && binding
+                    .chars()
+                    .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+            {
+                names.insert(binding.to_string());
+            }
+        }
+    }
+    let mut cursor = scope;
+    while let Some(pos) = cursor.find("let ") {
+        let rest = cursor[pos + "let ".len()..].trim_start();
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+        let name: String = rest
+            .chars()
+            .take_while(|ch| *ch == '_' || ch.is_ascii_alphanumeric())
+            .collect();
+        if !name.is_empty() {
+            names.insert(name);
+        }
+        cursor = &cursor[pos + "let ".len()..];
+    }
+    names
+}
+
+fn matching_close_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in text[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn local_module_names(lines: &[&str]) -> BTreeSet<String> {
@@ -497,7 +728,7 @@ fn is_ident_continue(ch: char) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct DetectedSyntaxSite {
+pub(super) struct DetectedSyntaxSite {
     line: usize,
     end_line: usize,
     column: usize,
@@ -512,22 +743,35 @@ struct DetectedSyntaxSite {
 fn detect_syntax_sites(
     parsed: &ParsedSource,
     extern_names: &BTreeSet<String>,
+    extern_statics: &ExternStaticNames,
+    local_static_muts: &BTreeSet<String>,
     local_modules: &BTreeSet<String>,
-) -> Vec<DetectedSyntaxSite> {
+    unions: &UnionDeclarations,
+) -> (Vec<DetectedSyntaxSite>, disposition::NonNullDecisions) {
     let mut sites = Vec::new();
     let unsafe_block_ranges = unsafe_block_ranges(parsed);
     let unsafe_fn_ranges = unsafe_fn_ranges(parsed);
     let operation_block_ranges = operation_block_ranges(parsed, &unsafe_block_ranges);
+    let nonnull = disposition::nonnull_call_decisions(
+        &parsed.nodes,
+        &unsafe_block_ranges,
+        &unsafe_fn_ranges,
+        !parsed.parse_errors.is_empty(),
+    );
     for fact in &parsed.nodes {
-        let Some((kind, family)) = detect_syntax_site(
+        let Some((kind, family)) = detect_syntax_site(SyntaxSiteCtx {
             fact,
-            &parsed.text,
-            &unsafe_block_ranges,
-            &unsafe_fn_ranges,
-            &operation_block_ranges,
+            source: &parsed.text,
+            unsafe_block_ranges: &unsafe_block_ranges,
+            unsafe_fn_ranges: &unsafe_fn_ranges,
+            operation_block_ranges: &operation_block_ranges,
             extern_names,
+            extern_statics,
+            local_static_muts,
             local_modules,
-        ) else {
+            unions,
+            nonnull: &nonnull,
+        }) else {
             continue;
         };
         let _span_len = fact.end.saturating_sub(fact.start);
@@ -550,7 +794,7 @@ fn detect_syntax_sites(
             .cmp(&right.line)
             .then(left.column.cmp(&right.column))
     });
-    sites
+    (sites, nonnull)
 }
 
 fn without_parent_duplicate_operations(sites: Vec<DetectedSyntaxSite>) -> Vec<DetectedSyntaxSite> {
@@ -624,8 +868,12 @@ fn syntax_site_covers_fallback(
 ) -> bool {
     if *kind == UnsafeSiteKind::Operation && *family == OperationFamily::UnsafeFnCall {
         return syntax_sites.iter().any(|site| {
-            site.kind == UnsafeSiteKind::FfiCall
-                && site.family == OperationFamily::Ffi
+            ((site.kind == UnsafeSiteKind::FfiCall && site.family == OperationFamily::Ffi)
+                || (site.kind == UnsafeSiteKind::Operation
+                    && matches!(
+                        site.family,
+                        OperationFamily::Ffi | OperationFamily::StaticMut
+                    )))
                 && site.line <= line
                 && line <= site.end_line
         });
@@ -730,15 +978,34 @@ fn syntax_site_uses_exact_range(kind: &UnsafeSiteKind) -> bool {
     )
 }
 
-fn detect_syntax_site(
-    fact: &SyntaxNodeFact,
-    source: &str,
-    unsafe_block_ranges: &[(usize, usize)],
-    unsafe_fn_ranges: &[(usize, usize)],
-    operation_block_ranges: &BTreeSet<(usize, usize)>,
-    extern_names: &BTreeSet<String>,
-    local_modules: &BTreeSet<String>,
-) -> Option<(UnsafeSiteKind, OperationFamily)> {
+struct SyntaxSiteCtx<'a> {
+    fact: &'a SyntaxNodeFact,
+    source: &'a str,
+    unsafe_block_ranges: &'a [(usize, usize)],
+    unsafe_fn_ranges: &'a [(usize, usize)],
+    operation_block_ranges: &'a BTreeSet<(usize, usize)>,
+    extern_names: &'a BTreeSet<String>,
+    extern_statics: &'a ExternStaticNames,
+    local_static_muts: &'a BTreeSet<String>,
+    local_modules: &'a BTreeSet<String>,
+    unions: &'a UnionDeclarations,
+    nonnull: &'a disposition::NonNullDecisions,
+}
+
+fn detect_syntax_site(ctx: SyntaxSiteCtx<'_>) -> Option<(UnsafeSiteKind, OperationFamily)> {
+    let SyntaxSiteCtx {
+        fact,
+        source,
+        unsafe_block_ranges,
+        unsafe_fn_ranges,
+        operation_block_ranges,
+        extern_names,
+        extern_statics,
+        local_static_muts,
+        local_modules,
+        unions,
+        nonnull,
+    } = ctx;
     if !syntax_kind_can_be_unsafe_site(&fact.kind) {
         return None;
     }
@@ -753,6 +1020,40 @@ fn detect_syntax_site(
     // BLOCK_EXPR nodes (the kind that reaches the FFI guard), and lazily —
     // the closure is only invoked when the guard is evaluated.
     let masked_compact_for_ffi = || syntax_detection_text(&compact);
+    // Bare extern-static family for this block, computed once and skipped
+    // entirely when the file declares no extern statics.
+    let extern_static_family = (fact.kind == "BLOCK_EXPR"
+        && (!extern_statics.immutable.is_empty() || !extern_statics.mutable.is_empty())
+        && compact.starts_with("unsafe {")
+        && !operation_block_ranges.contains(&(fact.start, fact.end)))
+    .then(|| {
+        extern_static_use_family(
+            &masked_compact_for_ffi(),
+            extern_statics,
+            &shadowed_local_names(source, fact.start),
+        )
+    })
+    .flatten();
+    // Bare file-local `static mut` family for this block, computed once and
+    // skipped entirely when the file declares no file-local `static mut`.
+    let local_static_mut_family = (fact.kind == "BLOCK_EXPR"
+        && !local_static_muts.is_empty()
+        && compact.starts_with("unsafe {")
+        && !operation_block_ranges.contains(&(fact.start, fact.end)))
+    .then(|| {
+        local_static_mut_use_family(
+            &masked_compact_for_ffi(),
+            local_static_muts,
+            &shadowed_local_names(source, fact.start),
+        )
+    })
+    .flatten();
+    let union_field_family = (fact.kind == "BLOCK_EXPR"
+        && !unions.is_empty()
+        && compact.starts_with("unsafe {")
+        && !operation_block_ranges.contains(&(fact.start, fact.end)))
+    .then(|| union_field_use_family(&masked_compact_for_ffi(), unions, source, fact.start))
+    .flatten();
     match fact.kind.as_str() {
         "FN" if declaration.contains("unsafe fn") => {
             Some((UnsafeSiteKind::UnsafeFn, OperationFamily::UnsafeDeclaration))
@@ -804,6 +1105,15 @@ fn detect_syntax_site(
                 ) =>
         {
             Some((UnsafeSiteKind::FfiCall, OperationFamily::Ffi))
+        }
+        "BLOCK_EXPR" if extern_static_family.is_some() => {
+            extern_static_family.map(|family| (UnsafeSiteKind::Operation, family))
+        }
+        "BLOCK_EXPR" if local_static_mut_family.is_some() => {
+            local_static_mut_family.map(|family| (UnsafeSiteKind::Operation, family))
+        }
+        "BLOCK_EXPR" if union_field_family.is_some() => {
+            union_field_family.map(|family| (UnsafeSiteKind::Operation, family))
         }
         "BLOCK_EXPR"
             if compact.starts_with("unsafe {")
@@ -872,6 +1182,15 @@ fn detect_syntax_site(
             ) && !is_inside_range(fact, unsafe_block_ranges)
                 && !is_inside_range(fact, unsafe_fn_ranges)
             {
+                return None;
+            }
+            if matches!(
+                result,
+                Some((UnsafeSiteKind::Operation, OperationFamily::NonNullUnchecked,))
+            ) && matches!(
+                nonnull.disposition_for_node(fact.start, fact.end),
+                Some(disposition::FamilyDisposition::CleanMiss { .. })
+            ) {
                 return None;
             }
             result
@@ -1258,12 +1577,10 @@ fn syntax_detection_text(compact: &str) -> String {
     normalize_call_spacing(line_for_text_detection(compact, &mut state).trim())
 }
 
-fn site_key(
-    line: usize,
-    kind: &UnsafeSiteKind,
-    family: &OperationFamily,
-) -> (usize, String, String) {
-    (line, kind.as_str().to_string(), family.as_str().to_string())
+type SiteKey = (usize, &'static str, &'static str);
+
+fn site_key(line: usize, kind: &UnsafeSiteKind, family: &OperationFamily) -> SiteKey {
+    (line, kind.as_str(), family.as_str())
 }
 
 fn visibility_for_snippet(snippet: &str) -> &'static str {
@@ -1477,6 +1794,327 @@ mod tests {
     }
 
     #[test]
+    fn extern_static_names_distinguish_mutability() {
+        let lines: Vec<&str> = vec![
+            "unsafe extern \"C\" {",
+            "    static ERRNO: i32;",
+            "    pub static mut COUNTER: u32;",
+            "    fn strlen(ptr: *const u8) -> usize;",
+            "}",
+            "static SAFE: i32 = 0;",
+        ];
+        let statics = extern_static_names(&lines);
+        assert!(statics.immutable.contains("ERRNO"));
+        assert!(statics.mutable.contains("COUNTER"));
+        assert!(!statics.immutable.contains("SAFE"));
+        assert!(!statics.mutable.contains("ERRNO"));
+    }
+
+    #[test]
+    fn extern_collectors_ignore_fn_pointer_statics_and_following_locals() {
+        let lines = vec![
+            "static CB: extern \"C\" fn() = cb;",
+            "static LOCAL: i32 = 0;",
+            "extern \"C\" fn helper() {}",
+            "static ALSO_LOCAL: u32 = 0;",
+        ];
+        let statics = extern_static_names(&lines);
+        assert!(statics.immutable.is_empty(), "{statics:?}");
+        assert!(statics.mutable.is_empty(), "{statics:?}");
+        assert!(extern_fn_names(&lines).is_empty());
+    }
+
+    #[test]
+    fn shadowed_local_names_include_params_after_fn_pointer_params() -> Result<(), String> {
+        let source = "pub fn f(cb: fn(i32), ERRNO: i32) -> i32 { unsafe { ERRNO } }";
+        let start = source
+            .find("unsafe {")
+            .ok_or("test source must contain an unsafe block")?;
+        let names = shadowed_local_names(source, start);
+        assert!(names.contains("ERRNO"), "{names:?}");
+        assert!(names.contains("cb"), "{names:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn extern_static_immutable_bare_read_cards_as_ffi() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "unsafe extern \"C\" {\n    static ERRNO: i32;\n}\n\npub fn current_errno() -> i32 {\n    // SAFETY: ERRNO is set by the foreign runtime before this read.\n    unsafe { ERRNO }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    unsafe { ERRNO }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
+        assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
+        assert_eq!(sites[0].operation.family, OperationFamily::Ffi);
+        assert_eq!(sites[0].site.snippet, "unsafe { ERRNO }");
+        Ok(())
+    }
+
+    #[test]
+    fn extern_static_mut_bare_use_cards_as_static_mut() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "unsafe extern \"C\" {\n    static mut COUNTER: u32;\n}\n\npub fn bump() -> u32 {\n    // SAFETY: callers serialize access to COUNTER.\n    unsafe { COUNTER += 1; COUNTER }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    unsafe { COUNTER += 1; COUNTER }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
+        assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
+        assert_eq!(sites[0].operation.family, OperationFamily::StaticMut);
+        Ok(())
+    }
+
+    #[test]
+    fn extern_static_same_name_safe_binding_does_not_route() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "unsafe extern \"C\" {\n    static ERRNO: i32;\n}\n\npub fn local_errno() -> i32 {\n    let ERRNO = 7;\n    // SAFETY: reads only the local binding above.\n    unsafe { ERRNO }\n}\n\npub fn plain_errno() -> i32 {\n    let ERRNO = 3;\n    ERRNO\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -8,1 +8,1 @@\n+    unsafe { ERRNO }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.operation.family != OperationFamily::Ffi
+                    && site.operation.family != OperationFamily::StaticMut),
+            "shadowed binding must not route to extern static families: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extern_static_declaration_line_is_not_a_bare_use() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "unsafe extern \"C\" {\n    static ERRNO: i32;\n    static mut COUNTER: u32;\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n+unsafe extern \"C\" {\n+    static ERRNO: i32;\n+    static mut COUNTER: u32;\n+}\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.site.kind != UnsafeSiteKind::Operation),
+            "declaration lines must not double-card as bare uses: {sites:#?}"
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.site.kind == UnsafeSiteKind::ExternBlock),
+            "extern block declaration card is expected: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extern_static_bare_use_outside_unsafe_block_does_not_route() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "unsafe extern \"C\" {\n    static ERRNO: i32;\n    static mut COUNTER: u32;\n}\n\npub fn plain_read() -> i32 {\n    { ERRNO }\n}\n\npub fn plain_bump() {\n    { COUNTER += 1; }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,1 +7,1 @@\n+    { ERRNO }\n@@ -11,1 +11,1 @@\n+    { COUNTER += 1; }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.operation.family != OperationFamily::Ffi
+                    && site.operation.family != OperationFamily::StaticMut),
+            "bare uses outside an unsafe block must not route to extern static families: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn static_mut_names_collect_only_file_local_mutable_statics() {
+        let lines: Vec<&str> = vec![
+            "unsafe extern \"C\" {",
+            "    static mut EXTERNAL: u32;",
+            "}",
+            "static mut LOCAL: u32 = 0;",
+            "pub static mut PUBLIC_MUT: u32 = 0;",
+            "static IMMUTABLE: u32 = 0;",
+            "mod inner {",
+            "    static mut INNER: u32 = 0;",
+            "}",
+        ];
+        let names = static_mut_names(&lines);
+        assert!(names.contains("LOCAL"), "{names:?}");
+        assert!(names.contains("PUBLIC_MUT"), "{names:?}");
+        assert!(names.contains("inner::INNER"), "{names:?}");
+        assert!(!names.contains("EXTERNAL"), "{names:?}");
+        assert!(!names.contains("IMMUTABLE"), "{names:?}");
+    }
+
+    #[test]
+    fn local_static_mut_bare_use_cards_as_static_mut() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "static mut COUNTER: u32 = 0;\n\npub fn bump() -> u32 {\n    // SAFETY: callers serialize access to COUNTER.\n    unsafe { COUNTER += 1; COUNTER }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,1 +6,1 @@\n+    unsafe { COUNTER += 1; COUNTER }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert_eq!(sites.len(), 1, "unexpected sites: {sites:#?}");
+        assert_eq!(sites[0].site.kind, UnsafeSiteKind::Operation);
+        assert_eq!(sites[0].operation.family, OperationFamily::StaticMut);
+        assert_eq!(sites[0].site.snippet, "unsafe { COUNTER += 1; COUNTER }");
+        Ok(())
+    }
+
+    #[test]
+    fn local_immutable_static_bare_use_does_not_route() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "static VALUE: u32 = 42;\n\npub fn read() -> u32 {\n    unsafe { VALUE }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,1 @@\n+    unsafe { VALUE }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.operation.family != OperationFamily::StaticMut
+                    && site.operation.family != OperationFamily::Ffi),
+            "immutable file-local static must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_static_mut_same_name_safe_binding_does_not_route() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "static mut COUNTER: u32 = 0;\n\npub fn local_counter() -> u32 {\n    let COUNTER = 7;\n    // SAFETY: reads only the local binding above.\n    unsafe { COUNTER }\n}\n\npub fn param_counter(COUNTER: u32) -> u32 {\n    unsafe { COUNTER }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6,1 +6,1 @@\n+    unsafe { COUNTER }\n@@ -10,1 +10,1 @@\n+    unsafe { COUNTER }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| !(site.site.kind == UnsafeSiteKind::Operation
+                    && site.operation.family == OperationFamily::StaticMut)),
+            "shadowed binding must not route to StaticMut: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_static_mut_declaration_line_is_not_a_bare_use() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(root.join("src/lib.rs"), "static mut COUNTER: u32 = 0;\n")
+            .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n+static mut COUNTER: u32 = 0;\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| site.site.kind != UnsafeSiteKind::Operation),
+            "declaration line must not double-card as a bare use: {sites:#?}"
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.site.kind == UnsafeSiteKind::StaticMut),
+            "static mut declaration card is expected: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_static_mut_bare_use_outside_unsafe_block_does_not_route() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "static mut COUNTER: u32 = 0;\n\npub fn plain_bump() {\n    { COUNTER += 1; }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+        let diff = crate::input::diff::parse_unified_diff(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4,1 +4,1 @@\n+    { COUNTER += 1; }\n",
+        );
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            sites
+                .iter()
+                .all(|site| !(site.site.kind == UnsafeSiteKind::Operation
+                    && site.operation.family == OperationFamily::StaticMut)),
+            "bare use outside an unsafe block must not route to StaticMut: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn syntax_detection_classifies_qualified_same_file_extern_calls_as_ffi_calls()
     -> Result<(), String> {
         let root = unique_temp_dir()?;
@@ -1613,6 +2251,13 @@ mod tests {
         );
         assert_eq!(
             detect_site("unsafe { slot.assume_init_read() }"),
+            Some((
+                UnsafeSiteKind::Operation,
+                OperationFamily::MaybeUninitAssumeInit
+            ))
+        );
+        assert_eq!(
+            detect_site("unsafe { MaybeUninit::array_assume_init(buf) }"),
             Some((
                 UnsafeSiteKind::Operation,
                 OperationFamily::MaybeUninitAssumeInit
@@ -1995,6 +2640,138 @@ mod tests {
 
         fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
         assert!(sites.is_empty(), "unexpected sites: {sites:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn syntax_first_homonym_new_unchecked_is_clean_miss_not_resurrected() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn build(p: *mut u8) -> *mut u8 {\n    unsafe { my_NonNull::new_unchecked(p) }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+
+        // The legacy line-substring rule still fires on this homonym; that is
+        // exactly the resurrection the structural disposition must suppress.
+        assert_eq!(
+            nonnull_operation_family("unsafe { my_NonNull::new_unchecked(p) }"),
+            Some(OperationFamily::NonNullUnchecked)
+        );
+
+        let result = scan_file(&root, &PathBuf::from("src/lib.rs"), None, true)?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            result
+                .sites
+                .iter()
+                .all(|site| site.operation.family != OperationFamily::NonNullUnchecked),
+            "homonym resurrected NonNullUnchecked: {:#?}",
+            result.sites
+        );
+        let entries: Vec<_> = result
+            .fallback_entries
+            .iter()
+            .filter(|entry| entry.family == OperationFamily::NonNullUnchecked)
+            .collect();
+        assert_eq!(entries.len(), 1, "entries: {:#?}", result.fallback_entries);
+        assert!(!entries[0].entered);
+        assert_eq!(entries[0].reason, "structural clean miss");
+        Ok(())
+    }
+
+    #[test]
+    fn syntax_first_nested_homonym_keeps_outer_card_only() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "use core::ptr::NonNull;\n\npub fn nested(p: *mut u8) -> NonNull<u8> {\n    unsafe { NonNull::new_unchecked(\n    my_NonNull::new_unchecked(p)\n) }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+
+        let result = scan_file(&root, &PathBuf::from("src/lib.rs"), None, true)?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        let nonnull: Vec<_> = result
+            .sites
+            .iter()
+            .filter(|site| site.operation.family == OperationFamily::NonNullUnchecked)
+            .collect();
+        assert_eq!(nonnull.len(), 1, "sites: {:#?}", result.sites);
+        assert!(
+            !nonnull[0].operation.expression.contains("my_NonNull"),
+            "homonym kept instead of the real call: {:#?}",
+            nonnull[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn syntax_first_real_nonnull_call_stays_detected_with_entry() -> Result<(), String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "use core::ptr::NonNull;\n\npub fn build(p: *mut u8) -> NonNull<u8> {\n    unsafe { NonNull::new_unchecked(p) }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+
+        let result = scan_file(&root, &PathBuf::from("src/lib.rs"), None, true)?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        let nonnull: Vec<_> = result
+            .sites
+            .iter()
+            .filter(|site| site.operation.family == OperationFamily::NonNullUnchecked)
+            .collect();
+        assert_eq!(nonnull.len(), 1, "sites: {:#?}", result.sites);
+        let entries: Vec<_> = result
+            .fallback_entries
+            .iter()
+            .filter(|entry| entry.family == OperationFamily::NonNullUnchecked)
+            .collect();
+        assert_eq!(entries.len(), 1, "entries: {:#?}", result.fallback_entries);
+        assert!(entries[0].entered);
+        Ok(())
+    }
+
+    #[test]
+    fn syntax_first_other_new_unchecked_keeps_own_family_without_nonnull_card() -> Result<(), String>
+    {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn build(x: u8) -> u8 {\n    unsafe { Foo::new_unchecked(x) }\n}\n",
+        )
+        .map_err(|err| format!("write temp source failed: {err}"))?;
+
+        let result = scan_file(&root, &PathBuf::from("src/lib.rs"), None, true)?;
+
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        assert!(
+            result
+                .sites
+                .iter()
+                .all(|site| site.operation.family != OperationFamily::NonNullUnchecked),
+            "unexpected NonNull card: {:#?}",
+            result.sites
+        );
+        assert!(
+            result
+                .sites
+                .iter()
+                .any(|site| site.operation.family == OperationFamily::UnsafeFnCall),
+            "Foo::new_unchecked must keep its own family card: {:#?}",
+            result.sites
+        );
         Ok(())
     }
 
@@ -2564,6 +3341,202 @@ impl<T> Tagged<T> {\n\
             Some((UnsafeSiteKind::UnsafeFn, OperationFamily::UnsafeDeclaration)),
             "restricted-visibility named unsafe fn declaration must still be detected"
         );
+    }
+
+    fn scan_union_source(source: &str) -> Result<Vec<ScannedSite>, String> {
+        let root = unique_temp_dir()?;
+        fs::create_dir_all(root.join("src"))
+            .map_err(|err| format!("create temp src failed: {err}"))?;
+        fs::write(root.join("src/lib.rs"), source)
+            .map_err(|err| format!("write temp source failed: {err}"))?;
+        let added = source
+            .lines()
+            .map(|line| format!("+{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diff_text = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,{} @@\n{added}\n",
+            source.lines().count()
+        );
+        let diff = crate::input::diff::parse_unified_diff(&diff_text);
+        let rel = PathBuf::from("src/lib.rs");
+        let sites = scan_file(&root, &rel, Some(&diff), false)?.sites;
+        fs::remove_dir_all(&root).map_err(|err| format!("remove temp dir failed: {err}"))?;
+        Ok(sites)
+    }
+
+    fn has_union_family(sites: &[ScannedSite]) -> bool {
+        sites
+            .iter()
+            .any(|site| site.operation.family == OperationFamily::UnionFieldRead)
+    }
+
+    #[test]
+    fn union_field_typed_receiver_read_routes() -> Result<(), String> {
+        let param_src = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_param(w: Word) -> u64 {\n    // SAFETY: caller ensures bits is the active variant.\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(param_src)?;
+        assert!(
+            has_union_family(&sites),
+            "param receiver must route: {sites:#?}"
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.site.kind == UnsafeSiteKind::Operation
+                    && site.operation.family == OperationFamily::UnionFieldRead),
+            "{sites:#?}"
+        );
+        let annotated_src = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_annotated() -> u64 {\n    let w: Word = Word { bits: 1 };\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(annotated_src)?;
+        assert!(
+            has_union_family(&sites),
+            "annotated receiver must route: {sites:#?}"
+        );
+        let literal_src = "union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_literal() -> u64 {\n    let w = Word { bits: 2 };\n    unsafe { w.bytes[0] as u64 }\n}\n";
+        let sites = scan_union_source(literal_src)?;
+        assert!(
+            has_union_family(&sites),
+            "literal-init receiver must route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_write_routes() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn write_field(mut w: Word) -> Word {\n    unsafe { w.bits = 42; }\n    w\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(has_union_family(&sites), "write must route: {sites:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_struct_receiver_same_named_field_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { bits: u64 }\n\npub fn read_struct() -> u64 {\n    let s: Holder = Holder { bits: 1 };\n    unsafe { s.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "struct receiver must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_scope_exited_union_let_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_outer(s: Holder) -> u64 {\n    { let s: Word = Word { bits: 1 }; let _ = s; }\n    unsafe { s.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "scope-exited union let must not retype outer struct receiver: {sites:#?}"
+        );
+        // Same construct inside the unsafe block: inner let popped before access.
+        let source2 = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_outer2(s: Holder) -> u64 {\n    unsafe { { let s: Word = Word { bits: 1 }; let _ = s; } s.bits }\n}\n";
+        let sites = scan_union_source(source2)?;
+        assert!(
+            !has_union_family(&sites),
+            "in-block scope-exited union let must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_reference_receiver_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_ref(w: &Word) -> u64 {\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "reference receiver is out of scope and must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_if_let_pattern_shadows_receiver() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { pub bits: u64 }\n\npub fn read_shadowed(s: Word, o: Option<Holder>) -> u64 {\n    if let Some(s) = o { unsafe { s.bits } } else { 0 }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "if-let pattern binding must shadow the union parameter: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_param_before_generic_typed_param_routes() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_gen(w: Word, v: Vec<u8>) -> u64 {\n    let _ = v;\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            has_union_family(&sites),
+            "union param before a generic-typed param must route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_untyped_receiver_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn unknown_maker() -> u64 { 0 }\n\npub fn read_unknown() -> u64 {\n    let w = unknown_maker();\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "untyped receiver must not route: {sites:#?}"
+        );
+        // Unknown-name receiver with no binding at all also must not route.
+        let source2 = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_ghost() -> u64 {\n    unsafe { ghost.bits }\n}\n";
+        let sites = scan_union_source(source2)?;
+        assert!(
+            !has_union_family(&sites),
+            "unknown receiver must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_rebound_receiver_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub struct Holder { bits: u64 }\n\npub fn read_rebound() -> u64 {\n    let w: Word = Word { bits: 1 };\n    let w: Holder = Holder { bits: 2 };\n    unsafe { w.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "rebound receiver must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_not_declared_on_that_union_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_wrong(w: Word) -> u64 {\n    unsafe { w.missing }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "undeclared field must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_outside_unsafe_block_does_not_route() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn read_plain(w: Word) -> u64 {\n    { w.bits }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            !has_union_family(&sites),
+            "outside unsafe must not route: {sites:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn union_field_manuallydrop_escape_keeps_raw_pointer_read() -> Result<(), String> {
+        let source = "pub union Word { bits: u64, bytes: [u8; 8] }\n\npub fn escape(w: Word) -> u64 {\n    let md = std::mem::ManuallyDrop::new(w);\n    unsafe { std::ptr::read(&md.bits) }\n}\n";
+        let sites = scan_union_source(source)?;
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.operation.family == OperationFamily::RawPointerRead),
+            "ManuallyDrop escape must keep raw_pointer_read: {sites:#?}"
+        );
+        assert!(
+            !has_union_family(&sites),
+            "ManuallyDrop escape must not route to union: {sites:#?}"
+        );
+        Ok(())
     }
 
     fn unique_temp_dir() -> Result<PathBuf, String> {

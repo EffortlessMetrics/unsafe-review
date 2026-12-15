@@ -1,0 +1,60 @@
+{
+  "schema": "unsafe-review/crates-publish-candidate/v1",
+  "version": "0.6.0",
+  "qualified_package_source_sha": "7f9fcf77972462b074a4df17986d2c611bbb218f",
+  "qualified_package_source_tree": "7f1807cc0ca7ca3943fd661b20b35ebef810853a",
+  "lockfile_sha256": "8f09d5a379aec28fdc700826d85731489cfb8eb5341d406e195aa52672841cfe",
+  "toolchain": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "package_input_paths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/unsafe-review-core",
+    "crates/unsafe-review-cli",
+    "crates/unsafe-review"
+  ],
+  "packages": [
+    {
+      "name": "unsafe-review-core",
+      "version": "0.6.0",
+      "archive_sha256": "c9f125b98294899931a78ddf4f78b38af947a0f4bcdf4d47cf1a0fa35ec6f6cb",
+      "file_count": 211,
+      "list_sha256": "173b7d711efe4b5b1cc4f75b7364bd5857c995a261929cc19810ea344f2ad4c3",
+      "content_sha256": "f0bf85aac3ac70c58cc307dbff9b39776028303cad74f0a225ec389745dc78f8",
+      "repo_content_sha256": "6bfa7c4e4f1fdf33aa1bf3b856fd468233904c7c700935d595e1127950ef5749",
+      "normalized_manifest_sha256": "2965aaa779d9e7e63c898ff009c014d0af74205e9f106eb4b396e6a644efe1be",
+      "dependencies": {}
+    },
+    {
+      "name": "unsafe-review-cli",
+      "version": "0.6.0",
+      "archive_sha256": "6b8fecbcfa838590a2c18f8b0a6b02760a301bc3c08abd12f08266030c8facd1",
+      "file_count": 45,
+      "list_sha256": "4ee5fac1f42f2a3fd438f45a456c8b8ff19e032842ec46d63b5542caef6d1b6b",
+      "content_sha256": "3575a9638ff2428a6b38b36abae254e1fb775352cd9ef46f65506841e1a6424c",
+      "repo_content_sha256": "0c77fbcf3ffd92a75b4ff57c1cbb47f65946d9a9b55340ad18addc6e0960d5e9",
+      "normalized_manifest_sha256": "7cd1f5e654c424ba9efd57b9bd496a4ae523fc392e399e98eb72fd3983f22e12",
+      "dependencies": {
+        "unsafe-review-core": "0.6.0"
+      }
+    },
+    {
+      "name": "unsafe-review",
+      "version": "0.6.0",
+      "archive_sha256": "db852596b6bd9327171cd8ace46c9010574cf0faf836fd3072f76588ed8bd758",
+      "file_count": 12,
+      "list_sha256": "4714c2485883635b12a4c8b5e8edd6c83560eab279f786aeb7a4d35b494bd2f7",
+      "content_sha256": "2d78ab28a6bcdbc4edd08750b8fe05859d69c7b6c874003cc04f7c64069398da",
+      "repo_content_sha256": "9fae322a3554d27bf3f794896b2ce4646599fa15d42696f5a26ea6ba420242f5",
+      "normalized_manifest_sha256": "169f04cb674ecaba9058b768a709a43ec4b9991211c023ea1f7060b1b1679418",
+      "dependencies": {
+        "unsafe-review-cli": "0.6.0",
+        "unsafe-review-core": "0.6.0"
+      }
+    }
+  ],
+  "package_proof_sha256": "27fac8fe6e4e398d117b0eb0752e635f315ade97bc519354295bd6eb09718408",
+  "claim_boundary": "Candidate package content and staged installation evidence only; not publication authorization or a safety/accuracy claim.",
+  "pull_request": 586,
+  "independent_reviewer": "EffortlessSteven",
+  "required_check": "Unsafe Review Rust Result"
+}

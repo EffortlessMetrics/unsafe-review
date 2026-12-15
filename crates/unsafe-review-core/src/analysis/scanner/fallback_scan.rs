@@ -1,7 +1,8 @@
 use super::{
-    ScannedSite, detect_site, is_incomplete_multiline_copy, is_incomplete_multiline_transmute,
-    is_incomplete_multiline_transmute_copy, line_for_text_detection, scan_site, site_key,
-    syntax_operation_covers_fallback, syntax_scan::SyntaxSiteIndex, syntax_site_covers_fallback,
+    ScannedSite, detect_site, detect_site_with_nonnull, disposition, is_incomplete_multiline_copy,
+    is_incomplete_multiline_transmute, is_incomplete_multiline_transmute_copy,
+    line_for_text_detection, scan_site, site_key, syntax_operation_covers_fallback,
+    syntax_scan::SyntaxSiteIndex, syntax_site_covers_fallback,
 };
 use crate::domain::{OperationFamily, UnsafeSiteKind};
 use crate::input::diff::DiffIndex;
@@ -13,10 +14,12 @@ pub(super) fn sites(
     diff: Option<&DiffIndex>,
     repo_mode: bool,
     lines: &[&str],
-    syntax_sites: &[super::DetectedSyntaxSite],
-    syntax_index: &SyntaxSiteIndex,
-    seen: &mut BTreeSet<(usize, String, String)>,
+    dispatch: &mut super::disposition::FallbackDispatch<'_>,
+    seen: &mut BTreeSet<super::SiteKey>,
 ) -> Vec<ScannedSite> {
+    let syntax_sites: &[_] = dispatch.syntax_sites;
+    let syntax_index = dispatch.syntax_index;
+    let nonnull: &super::disposition::NonNullDecisions = dispatch.nonnull;
     let in_unsafe_block = unsafe_block_scope_per_line(lines);
     let mut out = Vec::new();
     let mut line_comment_state = super::LineCommentState::default();
@@ -30,6 +33,47 @@ pub(super) fn sites(
         }
         let Some((kind, family)) = detect_site(detection_trimmed) else {
             continue;
+        };
+        // Syntax-first dispatch for `NonNullUnchecked`: a structural clean
+        // miss is authoritative, so the text path re-detects without the
+        // rejected family instead of resurrecting it. Every `NonNullUnchecked`
+        // text hit records whether fallback entered and why.
+        let (kind, family) = match (kind, family) {
+            (UnsafeSiteKind::Operation, OperationFamily::NonNullUnchecked)
+                if nonnull.clean_miss_redetects_line(line_no) =>
+            {
+                dispatch.entries.push(disposition::FallbackEntry {
+                    family: OperationFamily::NonNullUnchecked,
+                    line: line_no,
+                    entered: false,
+                    reason: "structural clean miss",
+                });
+                let Some(redetected) = detect_site_with_nonnull(detection_trimmed, false) else {
+                    continue;
+                };
+                redetected
+            }
+            (kind, family) => {
+                if family == OperationFamily::NonNullUnchecked {
+                    let reason = if syntax_operation_covers_fallback(syntax_sites, line_no, &family)
+                    {
+                        "fallback entered; syntax detection covers this line (dedup downstream)"
+                    } else if nonnull.parse_failed_covers_line(line_no) || nonnull.parse_failed {
+                        "fallback entered; parse-failed aperture"
+                    } else if nonnull.unsupported_covers_line(line_no) {
+                        "fallback entered; unsupported macro aperture"
+                    } else {
+                        "fallback entered; structural detection aperture"
+                    };
+                    dispatch.entries.push(disposition::FallbackEntry {
+                        family: OperationFamily::NonNullUnchecked,
+                        line: line_no,
+                        entered: true,
+                        reason,
+                    });
+                }
+                (kind, family)
+            }
         };
         // Gate bare-name call-site families on syntactic unsafe scope.
         // These operations are only legal inside `unsafe { }` blocks or `unsafe fn`
@@ -69,19 +113,24 @@ pub(super) fn sites(
         {
             continue;
         }
-        if fallback_is_shadowed_by_syntax(FallbackShadowInput {
-            lines,
-            syntax_sites,
-            syntax_index,
-            idx,
-            line_no,
-            detection_trimmed,
-            kind: &kind,
-            family: &family,
-        }) {
+        // A whole-line fallback cannot identify which of several
+        // functions owns a finding. Defer to the parsed sites.
+        let key = site_key(line_no, &kind, &family);
+        if syntax_index.shares_key(key)
+            || fallback_is_shadowed_by_syntax(FallbackShadowInput {
+                lines,
+                syntax_sites,
+                syntax_index,
+                idx,
+                line_no,
+                detection_trimmed,
+                kind: &kind,
+                family: &family,
+            })
+        {
             continue;
         }
-        seen.insert(site_key(line_no, &kind, &family));
+        seen.insert(key);
         if let Some(site) = scan_site::fallback_site(scan_site::FallbackSiteInput {
             rel,
             diff,
@@ -229,7 +278,7 @@ fn is_comment_line(line: &str) -> bool {
 struct FallbackShadowInput<'a> {
     lines: &'a [&'a str],
     syntax_sites: &'a [super::DetectedSyntaxSite],
-    syntax_index: &'a SyntaxSiteIndex,
+    syntax_index: &'a SyntaxSiteIndex<'a>,
     idx: usize,
     line_no: usize,
     detection_trimmed: &'a str,

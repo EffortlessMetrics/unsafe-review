@@ -1,6 +1,10 @@
-use crate::analysis::{pipeline, receipts};
+use crate::analysis::{movement, pipeline, receipts};
 use crate::domain::{CardId, ReviewCard};
 use crate::freshness::AnalysisIdentity;
+use crate::input::aperture::{AnalysisAperture, render_aperture_human};
+use crate::input::cfg::{CardConfiguration, render_configuration_human};
+use crate::input::impact::{ImpactInventory, render_impact_human};
+use crate::input::stages::{StageInventory, render_stages_human};
 use crate::input::workspace;
 use crate::output::{
     agent, badges, comment_plan, confirmation, gate_manifest, human, json, lsp, markdown, outcome,
@@ -126,6 +130,12 @@ pub struct PerFileScanStats {
     pub file: PathBuf,
     /// Wall-clock milliseconds spent scanning this file (parse + site detection).
     pub scan_ms: u64,
+    /// Bytes read for this file. Deterministic for identical inputs.
+    pub bytes: u64,
+    /// Lines parsed for this file. Deterministic for identical inputs.
+    pub lines: u64,
+    /// Unsafe sites detected in this file. Deterministic for identical inputs.
+    pub sites: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +232,13 @@ pub struct Summary {
     pub unsafe_sites: usize,
     pub cards: usize,
     pub open_actionable_gaps: usize,
+    /// Source-role triage counts over emitted cards (SPEC-0041): production,
+    /// test, generated, and unknown buckets. They always sum to `cards`;
+    /// production-first review uses them to order work, never to hide it.
+    pub production_cards: usize,
+    pub test_cards: usize,
+    pub generated_cards: usize,
+    pub unknown_cards: usize,
     pub contract_missing: usize,
     pub guard_missing: usize,
     pub guarded_unwitnessed: usize,
@@ -251,6 +268,9 @@ pub struct Summary {
     pub worsened_gaps: usize,
     pub improved_gaps: usize,
     pub resolved_gaps: usize,
+    /// Exact subset of the ledger whose absence was established. Policy
+    /// projections use these IDs rather than guessing from file membership.
+    pub resolved_baseline_ids: BTreeSet<String>,
     pub inherited_gaps: usize,
     /// True when the scan emitted fewer cards than it discovered because the
     /// `max_cards` cap was exceeded and spread-selection dropped the remainder
@@ -290,6 +310,16 @@ impl Summary {
     }
 }
 
+/// Captured inputs needed to project a local analysis without consulting
+/// the checkout again.
+#[derive(Clone, Debug)]
+pub struct LocalAnalysis {
+    pub(crate) policy: crate::policy::SelectedPolicy,
+    /// Pinned, shell-quoted command through the changeset argument. Append
+    /// the card ID. Absent for sources the local CLI cannot reproduce.
+    pub context_command_prefix: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalyzeOutput {
     pub analysis_identity: AnalysisIdentity,
@@ -306,12 +336,29 @@ pub struct AnalyzeOutput {
     /// card resolved because we scanned its file and it is gone" from "baseline
     /// card not present because its file was out of diff scope" (SPEC-0030).
     pub diff_scoped_files: BTreeSet<PathBuf>,
+    /// On a diff-scoped run, changed Rust files from the diff that have no
+    /// file under the analysis root and were therefore not scanned at all.
+    /// Any non-empty value means the run reviewed less than the diff names:
+    /// renderers must surface these paths loudly, and callers must fail
+    /// closed when nothing at all resolved (wrong `--root`, usually a foreign
+    /// checkout or the wrong side of the reviewed change). Traversal,
+    /// absolute, and symlink-escaping paths are excluded here and recorded in
+    /// `rejected_diff_files` instead: they keep the #1883 exit-0 contract.
+    pub unresolved_diff_files: BTreeSet<PathBuf>,
+    /// On a diff-scoped run, changed Rust files from the diff that were
+    /// refused rather than missed: absolute paths, `..` traversals escaping
+    /// the root, and paths crossing a symlink that points outside the root.
+    /// Never resolved by design; never triggers the wrong-root error.
+    pub rejected_diff_files: BTreeSet<PathBuf>,
     /// Per-card coverage snapshot loaded from `policy/unsafe-review-baseline-snapshot.toml`.
     ///
     /// Output renderers use this to project the per-card `baseline_state`/`outcome_movement`
     /// from the same slot-level comparison the summary uses (SPEC-0030 §single-truth).
     /// Empty when no snapshot file exists (no worsened/improved projection possible).
     pub coverage_snapshot: BTreeMap<String, SnapshotCoverage>,
+    /// Selected policy ledgers and pinned lookups for local snapshots.
+    /// Ordinary checkout-based analyses use `None`.
+    pub local_source: Option<LocalAnalysis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +431,8 @@ pub fn evaluate_policy_report(mut input: AnalyzeInput) -> Result<PolicyReport, S
     policy_report::evaluate(&output)
 }
 
+/// Local snapshots use their captured ledgers. Ordinary checkout analyses
+/// continue to read ledger metadata from the analysis root at report time.
 pub fn evaluate_policy_report_from_output(output: &AnalyzeOutput) -> Result<PolicyReport, String> {
     policy_report::evaluate(output)
 }
@@ -517,6 +566,19 @@ pub fn render_json(output: &AnalyzeOutput) -> String {
     json::render(output)
 }
 
+/// Render the JSON analyze artifact with an evaluated configuration
+/// section for an explicit envelope selection. Default runs never call
+/// this: their artifacts stay byte-stable with no `configuration` key.
+pub fn render_json_with_configuration(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    environment_digest: &str,
+    note: Option<&str>,
+    items: &[CardConfiguration],
+) -> String {
+    json::render_with_configuration(output, provenance, environment_digest, note, items)
+}
+
 /// Render the JSON analyze artifact with attached traceable evidence metadata.
 ///
 /// The `provenance` block is inserted as a nested object in the output.
@@ -527,6 +589,176 @@ pub fn render_json_with_provenance(output: &AnalyzeOutput, provenance: &Provenan
 
 pub fn render_human(output: &AnalyzeOutput) -> String {
     human::render(output)
+}
+
+/// Render human output with an evaluated configuration section appended
+/// for an explicit envelope selection. Default runs never call this.
+pub fn render_human_with_configuration(
+    output: &AnalyzeOutput,
+    short: bool,
+    environment_digest: &str,
+    note: Option<&str>,
+    items: &[CardConfiguration],
+) -> String {
+    let mut rendered = if short {
+        human::render_short(output)
+    } else {
+        human::render(output)
+    };
+    rendered.push_str(&render_configuration_human(items, environment_digest, note));
+    rendered
+}
+
+/// Render the JSON analyze artifact with an aperture manifest section for
+/// an explicit `--aperture` run. Default runs never call this: their
+/// artifacts stay byte-stable with no `aperture` key.
+pub fn render_json_with_aperture(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    aperture: AnalysisAperture,
+) -> String {
+    json::render_with_aperture(output, provenance, aperture)
+}
+
+/// One evaluated configuration section for the unified section renderer.
+pub struct ConfigurationArgs<'a> {
+    pub environment_digest: &'a str,
+    pub note: Option<&'a str>,
+    pub items: &'a [CardConfiguration],
+}
+
+/// Render the JSON analyze artifact with any combination of additive
+/// sections. Default runs pass all `None` and stay byte-stable.
+pub fn render_json_with_sections(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    configuration: Option<ConfigurationArgs<'_>>,
+    aperture: Option<AnalysisAperture>,
+    impact: Option<ImpactInventory>,
+    stages: Option<StageInventory>,
+) -> String {
+    json::render_with_sections(
+        output,
+        provenance,
+        configuration.map(|section| json::ConfigurationSection {
+            environment_digest: section.environment_digest,
+            note: section.note,
+            items: section.items,
+        }),
+        aperture,
+        impact,
+        stages,
+    )
+}
+
+/// Render the JSON analyze artifact with a stage/fact-requirement section
+/// for an explicit `--stages` run. Default runs never call this: their
+/// artifacts stay byte-stable with no `stages` key.
+pub fn render_json_with_stages(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    stages: StageInventory,
+) -> String {
+    json::render_with_sections(output, provenance, None, None, None, Some(stages))
+}
+
+/// Render the JSON analyze artifact with a same-owner impact section for
+/// an explicit `--impact` run. Default runs never call this: their
+/// artifacts stay byte-stable with no `impact` key.
+pub fn render_json_with_impact(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    impact: ImpactInventory,
+) -> String {
+    json::render_with_sections(output, provenance, None, None, Some(impact), None)
+}
+
+/// Render human output with a stage/fact-requirement section appended for
+/// an explicit `--stages` run. Default runs never call this.
+pub fn render_human_with_stages(
+    output: &AnalyzeOutput,
+    short: bool,
+    stages: &StageInventory,
+) -> String {
+    let mut rendered = if short {
+        human::render_short(output)
+    } else {
+        human::render(output)
+    };
+    rendered.push_str(&render_stages_human(stages));
+    rendered
+}
+
+/// Render human output with a same-owner impact section appended for an
+/// explicit `--impact` run. Default runs never call this.
+pub fn render_human_with_impact(
+    output: &AnalyzeOutput,
+    short: bool,
+    impact: &ImpactInventory,
+) -> String {
+    let mut rendered = if short {
+        human::render_short(output)
+    } else {
+        human::render(output)
+    };
+    rendered.push_str(&render_impact_human(impact));
+    rendered
+}
+
+/// Render the JSON analyze artifact with both configuration and aperture
+/// sections for runs that select an envelope and `--aperture`.
+pub fn render_json_with_configuration_and_aperture(
+    output: &AnalyzeOutput,
+    provenance: Option<&Provenance>,
+    environment_digest: &str,
+    note: Option<&str>,
+    items: &[CardConfiguration],
+    aperture: AnalysisAperture,
+) -> String {
+    json::render_with_configuration_and_aperture(
+        output,
+        provenance,
+        environment_digest,
+        note,
+        items,
+        aperture,
+    )
+}
+
+/// Render human output with an aperture manifest section appended for an
+/// explicit `--aperture` run. Default runs never call this.
+pub fn render_human_with_aperture(
+    output: &AnalyzeOutput,
+    short: bool,
+    aperture: &AnalysisAperture,
+) -> String {
+    let mut rendered = if short {
+        human::render_short(output)
+    } else {
+        human::render(output)
+    };
+    rendered.push_str(&render_aperture_human(aperture));
+    rendered
+}
+
+/// Render human output with configuration and aperture sections appended
+/// for runs that select an envelope and `--aperture`.
+pub fn render_human_with_configuration_and_aperture(
+    output: &AnalyzeOutput,
+    short: bool,
+    environment_digest: &str,
+    note: Option<&str>,
+    items: &[CardConfiguration],
+    aperture: &AnalysisAperture,
+) -> String {
+    let mut rendered = if short {
+        human::render_short(output)
+    } else {
+        human::render(output)
+    };
+    rendered.push_str(&render_configuration_human(items, environment_digest, note));
+    rendered.push_str(&render_aperture_human(aperture));
+    rendered
 }
 
 pub fn render_human_short(output: &AnalyzeOutput) -> String {
@@ -1203,6 +1435,10 @@ fn days_in_month(year: u32, month: u32) -> u64 {
     }
 }
 
+pub use movement::{
+    MovementReport, MovementSummary, SubjectMovement, SubjectMovementEntry,
+    evaluate_base_head_movement,
+};
 pub use outcome::OutcomeReport;
 pub use policy_report::PolicyReport;
 pub use receipts::ReceiptAuditReport;

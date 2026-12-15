@@ -171,7 +171,7 @@ map is:
 | Source exceptions | `cargo-allow` | policy ledgers and receipts when introduced | Exception evidence, not broad suppression |
 | Dependency trust | `cargo-deny`; later `cargo-vet`; RustSec/`cargo-audit` where appropriate | future supply-chain wrapper and policy ledger | Dependency policy only; no unsafe-correctness claims |
 | Public API / release | `cargo-semver-checks`; rustdoc JSON for custom inventories | release-readiness lane | Release/manual proof, not ordinary PR cost |
-| Workflow policy | `actionlint`; `zizmor` | workflow allowlist, CI-lane whitelist, `xtask` checks | Correctness/security linting without expanding tokens |
+| Workflow policy | `jactionlint`; `zizmor` | workflow allowlist, CI-lane whitelist, `xtask` checks | Offline workflow correctness validation in the existing policy lane; embedded-script and security policy remain separate, without expanding tokens |
 | Text and config hygiene | `taplo`; `typos`; markdown/link tooling | docs/policy wrappers | Advisory until baselined, then explicitly gated |
 
 Substrate adoption rules:
@@ -317,7 +317,12 @@ and recreated as a private unpredictable directory under the per-job
 `RUNNER_TEMP`: cleanup is followed immediately by `mkdir -m 700` for the
 private parent and then `mktemp -d` for unpredictable staging. The upload action receives only the exact `summary.md` and
 `metadata.json`, and optional `test-diagnostics.json` regular-file paths, never
-a workspace or staging directory. `test-diagnostics.json` is capped at 16 KiB
+a workspace or staging directory. The verdict must be one canonical decimal
+shell exit status (0–255) followed by a newline. Malformed verdicts fail the
+job without exposing their contents. The schema 1.0 metadata encoder preserves
+the selected command's quotes and the literal staging path as JSON strings,
+with a numeric exit code. Encoding or staging failure withholds both upload
+paths and leaves the failed verdict in force. `test-diagnostics.json` is capped at 16 KiB
 and contains no raw output, panic text, backtrace, source snippet, environment
 value, secret, or arbitrary path. It is a diagnostic projection only and can
 never alter the run/attempt-keyed `core_exit` verdict. The workflow invokes
@@ -331,7 +336,7 @@ also created atomically inside that private staging directory and verified as a
 regular non-symlink before any read; the workflow never uses the predictable
 workspace `target/ci-core/redacted-excerpt.txt` path, and a failed write or move
 suppresses evidence outputs rather than falling through to a stale read. The retained status summary
-accepts only the fixed step ids `fmt`, `clippy`, `test`, and `check-pr`, decimal
+accepts only the fixed step ids `fmt`, `clippy`, `test`, `doc` and `check-pr`, decimal
 timing/exit fields, and the literal `skipped`; it is capped at 80 lines and 16
 KiB. Arbitrary stdout/stderr, bare tokens, PEM blocks, and other `core.log`
 content have no projection into the artifact.
@@ -420,6 +425,7 @@ protect spec, policy, package-boundary, docs-automation, goal, and CI-lane ledge
 Runs:
 
 ```text
+jactionlint --config-file .github/jactionlint.yaml --profile correctness --no-online --shellcheck= --pyflakes=
 cargo-allow doctor --profile spec-system
 cargo-allow check --profile spec-system --mode audit
 cargo-allow worklist --profile spec-system --format json
@@ -430,6 +436,18 @@ check-ci-lanes
 check-policy
 ```
 
+The workflow linter is jactionlint 2.6.0, pinned through action commit
+`72c00452809bcca05b8bc12acdcf15dd7a9c1c5e`. It runs immediately after checkout,
+before Cargo installation, in the existing job. An explicit empty token keeps
+the public binary download anonymous. The correctness profile and
+offline mode are explicit; external ShellCheck and Pyflakes are outside this
+initial semantic gate rather than depending on which executables happen to be
+on the runner. Existing checker lanes are not removed or weakened.
+This adds no workflow, event, required status, token scope, artifact upload,
+application build, or benchmark. Findings fail this static check without
+turning unsafe-review product findings into blockers. It does not establish
+hosted workflow success, release independence, or cold/warm cache timings.
+
 During the swarm CI budget window, pull-request runs are path-scoped to
 source-of-truth artifacts and the legacy parity snapshot:
 
@@ -438,9 +456,11 @@ policy/**
 .allow/**
 .rails/**
 plans/**
+docs/templates/**
 docs/specs/**
 docs/status/**
 .github/workflows/**
+.github/jactionlint.yaml
 xtask/**
 ```
 

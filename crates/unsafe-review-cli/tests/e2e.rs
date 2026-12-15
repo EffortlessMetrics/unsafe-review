@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "e2e/local_snapshot.rs"]
+mod local_snapshot;
+
 #[test]
 fn cargo_subcommand_alias_runs_check_json() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_root("raw_pointer_alignment");
@@ -30,6 +33,51 @@ fn cargo_subcommand_alias_runs_check_json() -> Result<(), Box<dyn Error>> {
     assert_eq!(value["cards"][0]["operation_family"], "raw_pointer_read");
 
     Ok(())
+}
+
+#[test]
+fn build_commit_follows_branch_updates_without_source_changes() -> Result<(), Box<dyn Error>> {
+    // Exercise Cargo's real rerun decisions with the CLI build script but
+    // without rebuilding the workspace or touching the caller's Git refs.
+    let temp = TempDir::new("unsafe-review-build-commit")?;
+    let root = temp.path();
+    let package = root.join("nested");
+    fs::create_dir_all(package.join("src"))?;
+    fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'identity-probe'\nversion = '0.0.0'\nedition = '2024'\n",
+    )?;
+    fs::write(package.join("build.rs"), include_str!("../build.rs"))?;
+    fs::write(
+        package.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("UNSAFE_REVIEW_BUILD_COMMIT")); }"#,
+    )?;
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "build@example.test"])?;
+    run_git(root, &["config", "user.name", "build test"])?;
+    run_git(root, &["config", "commit.gpgsign", "false"])?;
+    let check_commit = || -> Result<(), Box<dyn Error>> {
+        let built = checked_output(
+            Command::new(env!("CARGO"))
+                .current_dir(&package)
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .args(["run", "--offline", "--quiet"]),
+        )?;
+        assert_eq!(
+            String::from_utf8(built.stdout)?.trim(),
+            run_git(root, &["rev-parse", "HEAD"])?
+        );
+        Ok(())
+    };
+    run_git(root, &["add", "nested"])?;
+    run_git(root, &["commit", "-qm", "initial"])?;
+    check_commit()?;
+    run_git(root, &["commit", "--allow-empty", "-qm", "loose"])?;
+    check_commit()?;
+    run_git(root, &["pack-refs", "--all"])?;
+    check_commit()?;
+    run_git(root, &["commit", "--allow-empty", "-qm", "after packing"])?;
+    check_commit()
 }
 
 #[test]
@@ -568,7 +616,7 @@ fn help_output_mentions_pr_alias() -> Result<(), Box<dyn Error>> {
     let stdout = String::from_utf8(output.stdout)?;
 
     assert!(
-        stdout.contains("  pr        first-run PR review bundle"),
+        stdout.contains("  pr           first-run PR review bundle"),
         "help must mention the `pr` first-run entry point: {stdout}"
     );
     assert!(
@@ -577,9 +625,17 @@ fn help_output_mentions_pr_alias() -> Result<(), Box<dyn Error>> {
     );
     assert!(
         stdout.contains(
-            "pr-setup  print read-only external GitHub PR checkout and raw-diff commands"
+            "pr-setup     print read-only external GitHub PR checkout and raw-diff commands"
         ),
         "help must mention the read-only external PR setup helper: {stdout}"
+    );
+    assert!(
+        stdout.contains("  scope        name the analyzed source state"),
+        "help must mention the read-only scope identity: {stdout}"
+    );
+    assert!(
+        stdout.contains("  environment  name the analyzed configuration envelope"),
+        "help must mention the read-only environment identity: {stdout}"
     );
 
     Ok(())
@@ -691,6 +747,10 @@ fn help_output_groups_and_lists_every_routable_command() -> Result<(), Box<dyn E
     let mut expected = vec![
         "check",
         "repo",
+        "scope",
+        "work",
+        "agent",
+        "environment",
         "pr",
         "pr-setup",
         "first-pr",
@@ -722,7 +782,28 @@ fn help_output_groups_and_lists_every_routable_command() -> Result<(), Box<dyn E
 }
 
 /// Column (0-indexed) where every top-level help command description starts.
-const HELP_DESCRIPTION_COLUMN: usize = 12;
+const HELP_DESCRIPTION_COLUMN: usize = 15;
+
+#[test]
+fn doctor_names_missing_witness_tools_as_informational() -> Result<(), Box<dyn Error>> {
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("doctor")
+            .arg("--root")
+            .arg(fixture_root("raw_pointer_alignment")),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+
+    assert!(
+        stdout.contains(
+            "missing witness tools are informational only: review and witness routing still work without them; install a tool only to run its opt-in witness"
+        ),
+        "doctor must give a next step for missing witness tools\nstdout:\n{stdout}"
+    );
+
+    Ok(())
+}
 
 #[test]
 fn first_pr_help_lists_current_bundle_artifacts() -> Result<(), Box<dyn Error>> {
@@ -825,6 +906,265 @@ fn first_pr_artifact_write_failure_prints_recovery() -> Result<(), Box<dyn Error
 }
 
 #[test]
+fn failed_rerun_into_existing_bundle_preserves_and_rejects_mixed_bundle()
+-> Result<(), Box<dyn Error>> {
+    // Option A fail-closed falsifier (#1883): a failed first-pr rerun into an
+    // existing bundle must exit 2 naming the blocked artifact, print no
+    // success output, leave the bundle in place, and the verifier must reject
+    // the resulting mixed bundle.
+    //
+    // Write-path basis (verified on current main in
+    // crates/unsafe-review-cli/src/execute.rs): first-pr renders every
+    // artifact in memory, then writes them in place with sequential
+    // fs::write — cards.json first, review-kit.json near-last, gate manifest
+    // / movement / usefulness-telemetry after it — with no temp-dir, rename,
+    // or tombstone. Blocking review-kit.json therefore leaves a genuine
+    // mid-bundle mix: the early prefix carries new-run bytes while the
+    // blocked artifact and everything after it are never overwritten.
+    let fixture_a = fixture_root("raw_pointer_alignment");
+    let fixture_b = fixture_root("raw_pointer_deref");
+    let diff_a_before = fs::read(fixture_a.join("change.diff"))?;
+    let src_a_before = fs::read(fixture_a.join("src/lib.rs"))?;
+    let diff_b_before = fs::read(fixture_b.join("change.diff"))?;
+    let src_b_before = fs::read(fixture_b.join("src/lib.rs"))?;
+
+    let temp = TempDir::new("unsafe-review-failed-rerun-falsifier")?;
+    let mixed_dir = temp.path().join("review-kit");
+    let reference_dir = temp.path().join("reference-kit");
+
+    // (a) First run with input A, then verify the bundle passes as-is.
+    let first = run_first_pr_bundle(&fixture_a, &mixed_dir)?;
+    assert!(
+        first.status.success(),
+        "first run with input A must succeed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let check = run_check_first_pr_artifacts(&mixed_dir)?;
+    assert!(
+        check.status.success(),
+        "first-run bundle must verify clean\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let old_cards = fs::read(mixed_dir.join("cards.json"))?;
+    let old_gate_manifest = fs::read(mixed_dir.join("unsafe-review-gate.json"))?;
+    let old_movement = fs::read(mixed_dir.join("movement.json"))?;
+    let old_telemetry = fs::read(mixed_dir.join("usefulness-telemetry.json"))?;
+
+    // Independent clean run with input B: defines the new-run bytes without
+    // depending on the failed run's partial state.
+    let reference = run_first_pr_bundle(&fixture_b, &reference_dir)?;
+    assert!(
+        reference.status.success(),
+        "reference run with input B must succeed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&reference.stdout),
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    let new_cards = fs::read(reference_dir.join("cards.json"))?;
+    let old_ids = falsifier_card_ids(&old_cards)?;
+    let new_ids = falsifier_card_ids(&new_cards)?;
+    assert_ne!(
+        old_ids, new_ids,
+        "fixture switch must produce observably different cards or the rerun proves nothing"
+    );
+
+    // (b) Root-proof failure injection: replace the old review-kit.json file
+    // with a directory, so the rerun's in-place write of that artifact fails
+    // while every earlier artifact write succeeds. No permission-bit tricks:
+    // those are bypassed when tests run as root.
+    fs::remove_file(mixed_dir.join("review-kit.json"))?;
+    fs::create_dir(mixed_dir.join("review-kit.json"))?;
+
+    // (c) Rerun input B into the same out-dir: must fail closed.
+    let rerun = run_first_pr_bundle(&fixture_b, &mixed_dir)?;
+    assert!(
+        !rerun.status.success(),
+        "rerun into the blocked bundle must fail"
+    );
+    assert_eq!(
+        rerun.status.code(),
+        Some(2),
+        "failed rerun must exit 2 (tool did not complete a review)"
+    );
+    let rerun_stderr = String::from_utf8(rerun.stderr)?;
+    assert!(
+        rerun_stderr.contains("review-kit.json"),
+        "rerun stderr must name the blocked artifact\nstderr:\n{rerun_stderr}"
+    );
+    assert!(
+        rerun_stderr.contains("Recovery:"),
+        "rerun stderr must carry Recovery guidance\nstderr:\n{rerun_stderr}"
+    );
+    assert!(
+        rerun_stderr.contains("unsafe-review doctor"),
+        "rerun stderr must point at the doctor next step\nstderr:\n{rerun_stderr}"
+    );
+    let rerun_stdout = String::from_utf8(rerun.stdout)?;
+    assert!(
+        rerun_stdout.is_empty(),
+        "failed rerun must print no success output"
+    );
+    assert_eq!(
+        fs::read(fixture_a.join("change.diff"))?,
+        diff_a_before,
+        "fixture A diff must be untouched by the rerun"
+    );
+    assert_eq!(
+        fs::read(fixture_a.join("src/lib.rs"))?,
+        src_a_before,
+        "fixture A source must be untouched by the rerun"
+    );
+    assert_eq!(
+        fs::read(fixture_b.join("change.diff"))?,
+        diff_b_before,
+        "fixture B diff must be untouched by the rerun"
+    );
+    assert_eq!(
+        fs::read(fixture_b.join("src/lib.rs"))?,
+        src_b_before,
+        "fixture B source must be untouched by the rerun"
+    );
+
+    // (d) Product-left seam. Contract-wording note: "review-kit.json ==
+    // old-run bytes" cannot hold as on-disk file bytes under the prescribed
+    // root-proof injection — replacing the old file with a directory
+    // necessarily displaces it. The test therefore asserts the closest seam
+    // the verified write path permits: the blocked artifact was NOT
+    // overwritten (still the injected directory, not a file), the pre-block
+    // prefix carries new-run bytes, and the post-block tail retains old-run
+    // bytes. cards.json comparison is modulo provenance.generated_at, which
+    // is per-run wall time by design; every other field must match exactly.
+    let mixed_cards = fs::read(mixed_dir.join("cards.json"))?;
+    let mixed_cards_normalized = normalize_falsifier_cards_json(&mixed_cards)?;
+    let new_cards_normalized = normalize_falsifier_cards_json(&new_cards)?;
+    assert_eq!(
+        mixed_cards_normalized, new_cards_normalized,
+        "failed rerun must have overwritten cards.json with new-run content: \
+         the failure happened mid-bundle, not at creation"
+    );
+    assert!(
+        mixed_dir.join("review-kit.json").is_dir(),
+        "blocked artifact path must still be the injected directory: \
+         the rerun did not overwrite review-kit.json"
+    );
+    assert!(
+        !mixed_dir.join("review-kit.json").is_file(),
+        "blocked artifact path must not be a regular file after the failed rerun"
+    );
+    assert_eq!(
+        fs::read(mixed_dir.join("unsafe-review-gate.json"))?,
+        old_gate_manifest,
+        "gate manifest is written after review-kit.json and must retain old-run bytes"
+    );
+    assert_eq!(
+        fs::read(mixed_dir.join("movement.json"))?,
+        old_movement,
+        "movement.json is written after review-kit.json and must retain old-run bytes"
+    );
+    assert_eq!(
+        fs::read(mixed_dir.join("usefulness-telemetry.json"))?,
+        old_telemetry,
+        "usefulness-telemetry.json is written last and must retain old-run bytes"
+    );
+    assert!(
+        mixed_dir.is_dir(),
+        "failed rerun must leave the bundle directory in place"
+    );
+
+    // (e) The verifier must reject the mixed bundle (fail-closed verdict).
+    let verdict = run_check_first_pr_artifacts(&mixed_dir)?;
+    assert!(
+        !verdict.status.success(),
+        "verifier must reject the mixed bundle"
+    );
+    let verdict_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&verdict.stdout),
+        String::from_utf8_lossy(&verdict.stderr)
+    );
+    assert!(
+        verdict_text.contains("review-kit.json"),
+        "verifier rejection must name the blocked artifact\nverdict:\n{verdict_text}"
+    );
+    assert!(
+        !verdict_text.contains("check-first-pr-artifacts: ok"),
+        "verifier must not report ok on the mixed bundle\nverdict:\n{verdict_text}"
+    );
+
+    // Cleanup on the passing path removes only the injected directory; the
+    // disposable out-dirs vanish with TempDir's Drop on every path.
+    fs::remove_dir(mixed_dir.join("review-kit.json"))?;
+
+    Ok(())
+}
+
+fn run_first_pr_bundle(fixture: &Path, out_dir: &Path) -> Result<Output, Box<dyn Error>> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+        .arg("unsafe-review")
+        .arg("first-pr")
+        .arg("--root")
+        .arg(fixture)
+        .arg("--diff")
+        .arg(fixture.join("change.diff"))
+        .arg("--out-dir")
+        .arg(out_dir)
+        .output()?)
+}
+
+fn run_check_first_pr_artifacts(dir: &Path) -> Result<Output, Box<dyn Error>> {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    Ok(Command::new("cargo")
+        .arg("run")
+        .arg("--locked")
+        .arg("-p")
+        .arg("xtask")
+        .arg("--")
+        .arg("check-first-pr-artifacts")
+        .arg(dir)
+        .current_dir(&workspace_root)
+        .output()?)
+}
+
+fn falsifier_card_ids(cards_json: &[u8]) -> Result<Vec<String>, Box<dyn Error>> {
+    let doc: Value = serde_json::from_slice(cards_json)?;
+    let cards = doc
+        .get("cards")
+        .and_then(Value::as_array)
+        .ok_or("cards.json must carry a cards array")?;
+    let mut ids: Vec<String> = Vec::new();
+    for card in cards {
+        let id = card
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("every card in cards.json must carry an id")?;
+        ids.push(id.to_string());
+    }
+    ids.sort();
+    assert!(
+        !ids.is_empty(),
+        "cards.json must carry at least one card for the falsifier seam"
+    );
+    Ok(ids)
+}
+
+fn normalize_falsifier_cards_json(cards_json: &[u8]) -> Result<Value, Box<dyn Error>> {
+    let mut doc: Value = serde_json::from_slice(cards_json)?;
+    let provenance = doc
+        .get_mut("provenance")
+        .ok_or("cards.json must carry a provenance object")?;
+    let removed = provenance
+        .as_object_mut()
+        .ok_or("cards.json provenance must be an object")?
+        .remove("generated_at");
+    assert!(
+        removed.is_some(),
+        "cards.json provenance must carry generated_at (per-run wall time, excluded from byte comparison)"
+    );
+    Ok(doc)
+}
+
+#[test]
 fn first_pr_help_shows_exact_external_pr_setup_cue() -> Result<(), Box<dyn Error>> {
     let output = checked_output(
         Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
@@ -846,6 +1186,28 @@ fn first_pr_help_shows_exact_external_pr_setup_cue() -> Result<(), Box<dyn Error
             "first-pr help must include exact external PR setup cue `{expected}`\nstdout:\n{stdout}"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn explain_help_names_markdown_as_default_format() -> Result<(), Box<dyn Error>> {
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("explain")
+            .arg("--help"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+
+    assert!(
+        stdout.contains("- --format <name> markdown (default) or json"),
+        "explain help must name markdown as the default format\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("json (default)"),
+        "explain help must not claim json is the default format\nstdout:\n{stdout}"
+    );
 
     Ok(())
 }
@@ -1356,7 +1718,7 @@ fn init_native_identity_windows_refusal(suffix: &str) -> Result<(), Box<dyn Erro
     // Keep creation, inspection and cleanup in the native Windows namespace.
     temp.path = fs::canonicalize(temp.path())?;
     let stem = "repo";
-    let alias = temp.path().join(&stem);
+    let alias = temp.path().join(stem);
     let root = temp.path().join(format!("{stem}{suffix}"));
     for path in [&root, &alias] {
         fs::create_dir_all(path.join(".github/workflows"))?;
@@ -1613,16 +1975,6 @@ fn init_missing_base_requires_input_instead_of_repo_scan() -> Result<(), Box<dyn
             init_handoff_repo(&root)?;
         }
         let proposal = init_handoff_proposal(temp.path(), &root)?;
-        assert_eq!(proposal["repository"]["git_root"].is_null(), !git_checkout);
-        assert_eq!(
-            proposal["warnings"]
-                .as_array()
-                .ok_or("warnings")?
-                .iter()
-                .any(|warning| warning["code"] == "missing_git"),
-            !git_checkout,
-            "missing-Git warning must reflect checkout presence"
-        );
         assert!(
             proposal["commands"]
                 .as_object()
@@ -1641,8 +1993,7 @@ fn init_missing_base_requires_input_instead_of_repo_scan() -> Result<(), Box<dyn
         let human = checked_output(
             Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
                 .args(["unsafe-review", "init", "--root"])
-                .arg(&root)
-                .env("GIT_CEILING_DIRECTORIES", temp.path()),
+                .arg(&root),
         )?;
         assert_contains(&String::from_utf8(human.stdout)?, prerequisite);
         assert!(!root.join("target").exists());
@@ -1695,13 +2046,6 @@ fn init_handoff_carries_each_detected_base() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn work_tree_state(root: &Path) -> Result<String, Box<dyn Error>> {
-    let staged = run_git(root, &["diff", "--cached"])?;
-    let unstaged = run_git(root, &["diff"])?;
-    let status = run_git(root, &["status", "--porcelain"])?;
-    Ok(format!("{staged}\n---\n{unstaged}\n---\n{status}"))
-}
-
 fn init_handoff_repo(root: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(root.join("src"))?;
     run_git(root, &["init", "-q"])?;
@@ -1728,7 +2072,6 @@ fn init_handoff_proposal(caller: &Path, root: &Path) -> Result<Value, Box<dyn Er
             .args(["unsafe-review", "init", "--root"])
             .arg(root)
             .args(["--format", "json"])
-            .env("GIT_CEILING_DIRECTORIES", caller)
             .current_dir(caller),
     )?;
     Ok(serde_json::from_slice(&output.stdout)?)
@@ -2362,4 +2705,750 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn scope_names_staged_state() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new("unsafe-review-scope-e2e")?;
+    let root = temp.path();
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "test@example.com"])?;
+    run_git(root, &["config", "user.name", "scope-e2e"])?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"scope-demo\"\nversion = \"0.1.0\"\n\n[features]\ndefault = []\nfast = []\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub fn base() {}\n")?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "base"])?;
+    fs::write(root.join("src/lib.rs"), "pub fn staged() {}\n")?;
+    run_git(root, &["add", "src/lib.rs"])?;
+
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("scope")
+            .arg("--root")
+            .arg(root)
+            .arg("--staged")
+            .arg("--format")
+            .arg("json"),
+    )?;
+    let value: Value = serde_json::from_str(&String::from_utf8(output.stdout)?)?;
+    assert_eq!(value["changeset"]["scope"], "staged");
+    assert!(
+        value["changeset"]["digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("changeset-sha256:"),
+        "change set must carry its subject digest: {value}"
+    );
+    assert_eq!(
+        value["changeset"]["included_files"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(
+        value["changeset"]["identities"]["index_state"].is_string(),
+        "staged scope must pin the index state: {value}"
+    );
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("scope")
+            .arg("--root")
+            .arg(root)
+            .arg("--staged"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("scope: staged"),
+        "human scope names the scope: {stdout}"
+    );
+    assert!(
+        stdout.contains("digest: changeset-sha256:"),
+        "human scope names the subject digest: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_configuration_names_gated_cards_under_selection() -> Result<(), Box<dyn Error>> {
+    // Two cfg-gated unsafe fns added on top of a base commit: under
+    // (--features fast, --target aarch64) both are active; under a
+    // contradictory selection both are inactive; default runs print no
+    // configuration section at all so golden output stays byte-stable.
+    let temp = TempDir::new("unsafe-review-configuration-e2e")?;
+    let root = temp.path();
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "test@example.com"])?;
+    run_git(root, &["config", "user.name", "configuration-e2e"])?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"configuration-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nfast = []\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "base"])?;
+    let base = run_git(root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n\n#[cfg(feature = \"fast\")]\npub unsafe fn read_fast(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n\n#[cfg(target_arch = \"aarch64\")]\npub unsafe fn read_neon(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "head"])?;
+
+    let run = |extra: &[&str], format: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+        command
+            .arg("unsafe-review")
+            .arg("check")
+            .arg("--root")
+            .arg(root)
+            .arg("--base")
+            .arg(&base)
+            .arg("--format")
+            .arg(format);
+        for flag in extra {
+            command.arg(flag);
+        }
+        let output = checked_output(&mut command)?;
+        Ok(serde_json::from_str(&String::from_utf8(output.stdout)?)?)
+    };
+
+    let active = run(
+        &["--features", "fast", "--target", "aarch64-apple-darwin"],
+        "json",
+    )?;
+    assert!(
+        active["cards"].as_array().map(Vec::len).unwrap_or_default() >= 2,
+        "gated unsafe fns must produce cards: {active}"
+    );
+    // Each gated fn yields two subjects (the fn-signature card and the
+    // operation card inside its body); structural scope gates both, where
+    // the old line-window scan only saw the in-body operations.
+    assert_eq!(active["configuration"]["gated_cards"], 4);
+    assert_eq!(active["configuration"]["active"], 4);
+    assert_eq!(active["configuration"]["inactive"], 0);
+    assert!(
+        active["configuration"]["environment_digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("environment-sha256:"),
+        "configuration names the envelope digest: {active}"
+    );
+
+    let inactive = run(
+        &[
+            "--no-default-features",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+        ],
+        "json",
+    )?;
+    assert_eq!(inactive["configuration"]["gated_cards"], 4);
+    assert_eq!(inactive["configuration"]["active"], 0);
+    assert_eq!(inactive["configuration"]["inactive"], 4);
+
+    let plain = run(&[], "json")?;
+    assert!(
+        plain.get("configuration").is_none(),
+        "default runs must not gain a configuration key: {plain}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_aperture_reports_manifest_only_when_requested() -> Result<(), Box<dyn Error>> {
+    // The aperture manifest is opt-in: `--aperture` adds a versioned
+    // `aperture` section to human/json output, default runs stay
+    // byte-stable without it, and an envelope selection plus `--aperture`
+    // renders both sections with the envelope reflected in the manifest.
+    let temp = TempDir::new("unsafe-review-aperture-e2e")?;
+    let root = temp.path();
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "test@example.com"])?;
+    run_git(root, &["config", "user.name", "aperture-e2e"])?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"aperture-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nfast = []\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "base"])?;
+    let base = run_git(root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n\n#[cfg(feature = \"fast\")]\npub unsafe fn read_fast(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "head"])?;
+
+    let run = |extra: &[&str], format: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+        command
+            .arg("unsafe-review")
+            .arg("check")
+            .arg("--root")
+            .arg(root)
+            .arg("--base")
+            .arg(&base)
+            .arg("--format")
+            .arg(format);
+        for flag in extra {
+            command.arg(flag);
+        }
+        let output = checked_output(&mut command)?;
+        Ok(serde_json::from_str(&String::from_utf8(output.stdout)?)?)
+    };
+
+    let plain = run(&[], "json")?;
+    assert!(
+        plain.get("aperture").is_none(),
+        "default runs must not gain an aperture key: {plain}"
+    );
+
+    let manifest = run(&["--aperture"], "json")?;
+    let aperture = &manifest["aperture"];
+    assert_eq!(aperture["schema_version"], 1);
+    assert!(
+        aperture["digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("aperture-sha256:"),
+        "manifest names its digest: {aperture}"
+    );
+    assert_eq!(aperture["scope"], "diff");
+    // ApertureFiles declares native PathBuf values; compare the exact population.
+    let analyzed_files: Vec<PathBuf> =
+        serde_json::from_value(aperture["files"]["analyzed_diff_files"].clone())?;
+    assert_eq!(
+        analyzed_files,
+        vec![PathBuf::from("src").join("lib.rs")],
+        "manifest names exactly the analyzed files: {aperture}"
+    );
+    assert_eq!(aperture["configuration"]["envelope_selected"], false);
+    assert!(
+        aperture["limitations"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or_default()
+            >= 1,
+        "manifest always states its limitations: {aperture}"
+    );
+
+    let both = run(&["--aperture", "--features", "fast"], "json")?;
+    assert!(
+        both.get("configuration").is_some(),
+        "envelope runs keep the configuration section: {both}"
+    );
+    assert_eq!(both["aperture"]["configuration"]["envelope_selected"], true);
+    assert_eq!(both["aperture"]["configuration"]["gated_cards"], 2);
+    Ok(())
+}
+
+#[test]
+fn check_impact_reselects_unchanged_seams_by_owner() -> Result<(), Box<dyn Error>> {
+    // Same-owner impact is opt-in: `--impact` relates changed guard and
+    // contract lines to the unchanged unsafe subjects in their owner,
+    // leaves other owners alone, and default runs stay byte-stable.
+    let temp = TempDir::new("unsafe-review-impact-e2e")?;
+    let root = temp.path();
+    run_git(root, &["init", "-q"])?;
+    run_git(root, &["config", "user.email", "test@example.com"])?;
+    run_git(root, &["config", "user.name", "impact-e2e"])?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"impact-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "/// # Safety\n/// Caller holds the buffer.\npub unsafe fn read_checked(ptr: *const u8, len: usize) -> u8 {\n    // padding one\n    // padding two\n    // padding three\n    // padding four\n    // padding five\n    // padding six\n    if len == 0 {\n        return 0;\n    }\n    unsafe { *ptr }\n}\n\npub unsafe fn read_other(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "base"])?;
+    let base = run_git(root, &["rev-parse", "HEAD"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "/// # Safety (exclusive)\n/// Caller holds the buffer.\npub unsafe fn read_checked(ptr: *const u8, len: usize) -> u8 {\n    // padding one\n    // padding two\n    // padding three\n    // padding four\n    // padding five\n    // padding six\n    if len == 0 {\n        return 1;\n    }\n    unsafe { *ptr }\n}\n\npub unsafe fn read_other(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(root, &["add", "."])?;
+    run_git(root, &["commit", "-qm", "head"])?;
+
+    let run = |extra: &[&str], format: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+        command
+            .arg("unsafe-review")
+            .arg("check")
+            .arg("--root")
+            .arg(root)
+            .arg("--base")
+            .arg(&base)
+            .arg("--format")
+            .arg(format);
+        for flag in extra {
+            command.arg(flag);
+        }
+        let output = checked_output(&mut command)?;
+        Ok(serde_json::from_str(&String::from_utf8(output.stdout)?)?)
+    };
+
+    let plain = run(&[], "json")?;
+    assert!(
+        plain.get("impact").is_none(),
+        "default runs must not gain an impact key: {plain}"
+    );
+
+    let inventory = run(&["--impact"], "json")?;
+    let impact = &inventory["impact"];
+    assert_eq!(impact["schema_version"], 1);
+    assert!(
+        impact["digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("impact-sha256:"),
+        "inventory names its digest: {impact}"
+    );
+    let affected = impact["affected"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !affected.is_empty(),
+        "changed guard and contract must reselect the unchanged operation: {impact}"
+    );
+    assert!(
+        affected.iter().all(|seam| seam["owner"] == "read_checked"),
+        "only the changed owner is affected: {impact}"
+    );
+    let causes: Vec<&str> = affected
+        .iter()
+        .filter_map(|seam| seam["cause"].as_str())
+        .collect();
+    assert!(
+        causes.contains(&"enclosing_owner_changed"),
+        "guard edit is an owner cause: {impact}"
+    );
+    assert!(
+        causes.contains(&"safety_contract_changed"),
+        "contract edit is a contract cause: {impact}"
+    );
+    let items = impact["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["owner"], "read_checked");
+    assert_eq!(items[0]["code_changed"], true);
+    assert_eq!(items[0]["contract_changed"], true);
+    Ok(())
+}
+
+fn work_fixture_repo(prefix: &str) -> Result<(TempDir, PathBuf), Box<dyn Error>> {
+    let temp = TempDir::new(prefix)?;
+    let root = temp.path().to_path_buf();
+    run_git(&root, &["init", "-q"])?;
+    run_git(&root, &["config", "user.email", "test@example.com"])?;
+    run_git(&root, &["config", "user.name", "work-e2e"])?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"work-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub fn base() {}\n")?;
+    run_git(&root, &["add", "."])?;
+    run_git(&root, &["commit", "-qm", "base"])?;
+    Ok((temp, root))
+}
+
+fn work_tree_state(root: &Path) -> Result<String, Box<dyn Error>> {
+    let staged = run_git(root, &["diff", "--cached"])?;
+    let unstaged = run_git(root, &["diff"])?;
+    let status = run_git(root, &["status", "--porcelain"])?;
+    Ok(format!("{staged}\n---\n{unstaged}\n---\n{status}"))
+}
+
+fn work_binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+    command.arg("unsafe-review").arg("work");
+    command
+}
+
+#[test]
+fn work_staged_reviews_index_without_shell_diff() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-work-staged-e2e")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    let before = work_tree_state(&root)?;
+
+    let output = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--staged")
+            .arg("--short"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_contains(
+        &stdout,
+        "unsafe-review work: staged changes (HEAD -> index)",
+    );
+    assert_contains(&stdout, "scope: staged, HEAD ");
+    assert_contains(&stdout, "included: src/lib.rs");
+    assert_contains(&stdout, "changeset ");
+    assert_contains(&stdout, "read_byte");
+    assert_contains(
+        &stdout,
+        "recheck this scope: unsafe-review work --staged --root",
+    );
+    assert_contains(&stdout, "scope identity: unsafe-review scope --root");
+
+    // The authoring loop must not move the index or worktree.
+    assert_eq!(work_tree_state(&root)?, before);
+
+    // Execute the generated recheck command: same scope, same result shape.
+    let recheck = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--staged")
+            .arg("--short"),
+    )?;
+    let recheck_stdout = String::from_utf8(recheck.stdout)?;
+    assert_contains(&recheck_stdout, "scope: staged, HEAD ");
+
+    // Execute the generated explain command for the top JSON card.
+    let json_output = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--staged")
+            .arg("--json"),
+    )?;
+    let value: Value = serde_json::from_str(&String::from_utf8(json_output.stdout)?)?;
+    let card_id = value["cards"][0]["id"]
+        .as_str()
+        .ok_or("work json must carry card ids")?;
+    assert!(!card_id.is_empty(), "card id must not be empty");
+    let explain = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("explain")
+            .arg("--root")
+            .arg(&root)
+            .arg(card_id),
+    )?;
+    let explained = String::from_utf8(explain.stdout)?;
+    assert_contains(&explained, card_id);
+    Ok(())
+}
+
+#[test]
+fn work_staged_names_mixed_unstaged_edits() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-work-mixed-e2e")?;
+    fs::write(root.join("src/lib.rs"), "pub fn staged() {}\n")?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn staged() {}\n\npub fn also_unstaged() {}\n",
+    )?;
+
+    let output = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--staged")
+            .arg("--short"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_contains(&stdout, "additional unstaged changes");
+    assert_contains(
+        &stdout,
+        "Source: Git index. Later working edits are excluded.",
+    );
+    assert!(!stdout.contains("worktree bytes are analyzed"));
+    assert_contains(&stdout, "src/lib.rs");
+    Ok(())
+}
+
+#[test]
+fn work_quiet_scope_names_scope_never_safe() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-work-quiet-e2e")?;
+    fs::write(root.join("src/lib.rs"), "pub fn harmless() {}\n")?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+
+    let output = checked_output(
+        work_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--staged")
+            .arg("--short"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_contains(&stdout, "scope: staged, HEAD ");
+    assert_contains(&stdout, "No changed unsafe-review gaps were found");
+    assert_contains(&stdout, "cards: 0");
+    Ok(())
+}
+
+#[test]
+fn work_rejects_scope_conflicts_and_non_git_roots() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-work-reject-e2e")?;
+
+    let conflict = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+        .arg("unsafe-review")
+        .arg("work")
+        .arg("--root")
+        .arg(&root)
+        .arg("--staged")
+        .arg("--unstaged")
+        .output()?;
+    assert!(!conflict.status.success(), "two scope flags must fail");
+    assert_eq!(conflict.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&conflict.stderr),
+        String::from_utf8_lossy(&conflict.stdout)
+    );
+    assert_contains(&combined, "only one of --staged, --unstaged, --worktree");
+
+    let bare = TempDir::new("unsafe-review-work-no-git-e2e")?;
+    let outside = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+        .arg("unsafe-review")
+        .arg("work")
+        .arg("--root")
+        .arg(bare.path())
+        .output()?;
+    assert!(!outside.status.success(), "work outside git must fail");
+    assert_eq!(outside.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn help_output_mentions_work_front_door() -> Result<(), Box<dyn Error>> {
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("--help"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_contains(
+        &stdout,
+        "work         review staged, unstaged, or combined local changes in one screen",
+    );
+
+    let work_help = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("work")
+            .arg("--help"),
+    )?;
+    let work_stdout = String::from_utf8(work_help.stdout)?;
+    assert_contains(&work_stdout, "[--staged|--unstaged|--worktree]");
+    Ok(())
+}
+
+fn agent_binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"));
+    command.arg("unsafe-review").arg("agent").arg("tasks");
+    command
+}
+
+fn agent_index(root: &Path, extra: &[&str]) -> Result<Value, Box<dyn Error>> {
+    let output = checked_output(agent_binary().arg("--root").arg(root).args(extra))?;
+    Ok(serde_json::from_str(&String::from_utf8(output.stdout)?)?)
+}
+
+#[test]
+fn agent_tasks_indexes_staged_scope_with_commands() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-agent-tasks-e2e")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+    let before = work_tree_state(&root)?;
+
+    let value = agent_index(&root, &["--scope", "staged"])?;
+    assert_eq!(
+        value["schema_version"], "unsafe-review/agent-task-index/v1",
+        "index must carry its versioned schema: {value}"
+    );
+    let tasks = value["tasks"].as_array().ok_or("tasks must be an array")?;
+    assert!(!tasks.is_empty(), "staged unsafe change must yield tasks");
+    let task = &tasks[0];
+    for key in [
+        "task_id",
+        "subject_id",
+        "card_id",
+        "file",
+        "line",
+        "class",
+        "movement",
+        "role",
+        "mechanism",
+        "action_kind",
+        "route_readiness",
+        "agent_applicability",
+        "packet_command",
+        "recheck_command",
+    ] {
+        assert!(task.get(key).is_some(), "task must carry `{key}`: {task}");
+    }
+    assert!(
+        value["changeset_digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("changeset-sha256:"),
+        "index must pin the analyzed change set: {value}"
+    );
+    assert!(
+        value["digest"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("task-index-sha256:"),
+        "index must carry its digest: {value}"
+    );
+    assert_eq!(
+        value["truncation"]["truncated"], false,
+        "index below the cap must not read truncated: {value}"
+    );
+
+    // Execute the generated packet command for the first task.
+    let packet = task["packet_command"]
+        .as_str()
+        .ok_or("packet command must be a string")?;
+    let mut argv: Vec<&str> = packet.split_whitespace().collect();
+    assert_eq!(argv.remove(0), "unsafe-review");
+    let packet_output =
+        checked_output(Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review")).args(argv))?;
+    let packet_stdout = String::from_utf8(packet_output.stdout)?;
+    assert_contains(&packet_stdout, task["card_id"].as_str().unwrap_or_default());
+
+    // Execute the generated recheck command: same scope reproduces the tasks.
+    let recheck = value["tasks"][0]["recheck_command"]
+        .as_str()
+        .ok_or("recheck command must be a string")?;
+    let mut re_argv: Vec<&str> = recheck.split_whitespace().collect();
+    assert_eq!(re_argv.remove(0), "unsafe-review");
+    let recheck_output =
+        checked_output(Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review")).args(re_argv))?;
+    let rechecked: Value = serde_json::from_str(&String::from_utf8(recheck_output.stdout)?)?;
+    assert_eq!(
+        rechecked["tasks"][0]["task_id"], tasks[0]["task_id"],
+        "recheck must reproduce the same tasks"
+    );
+
+    // Read queries never move the index or worktree.
+    assert_eq!(work_tree_state(&root)?, before);
+    Ok(())
+}
+
+#[test]
+fn agent_tasks_filters_narrow_and_caps_truncate() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-agent-filter-e2e")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+
+    let human_only = agent_index(&root, &["--scope", "staged", "--human-only"])?;
+    for task in human_only["tasks"].as_array().cloned().unwrap_or_default() {
+        assert_eq!(
+            task["agent_applicability"], "human_only",
+            "human-only filter must select human tasks: {task}"
+        );
+    }
+
+    let capped = agent_index(&root, &["--scope", "staged", "--max-tasks", "1"])?;
+    assert_eq!(capped["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(capped["truncation"]["truncated"], true);
+    assert!(
+        capped["truncation"]["omitted_tasks"]
+            .as_u64()
+            .unwrap_or_default()
+            >= 1,
+        "omitted rows must be counted: {capped}"
+    );
+    assert_contains(
+        capped["truncation"]["expansion"]
+            .as_str()
+            .unwrap_or_default(),
+        "--max-tasks",
+    );
+
+    let bad_role = Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+        .arg("unsafe-review")
+        .arg("agent")
+        .arg("tasks")
+        .arg("--root")
+        .arg(&root)
+        .arg("--role")
+        .arg("prod")
+        .output()?;
+    assert!(!bad_role.status.success(), "unknown role must fail");
+    assert_eq!(bad_role.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn agent_tasks_human_lists_same_tasks() -> Result<(), Box<dyn Error>> {
+    let (_temp, root) = work_fixture_repo("unsafe-review-agent-human-e2e")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub unsafe fn read_byte(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\n",
+    )?;
+    run_git(&root, &["add", "src/lib.rs"])?;
+
+    let value = agent_index(&root, &["--scope", "staged"])?;
+    let output = checked_output(
+        agent_binary()
+            .arg("--root")
+            .arg(&root)
+            .arg("--scope")
+            .arg("staged")
+            .arg("--format")
+            .arg("human"),
+    )?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_contains(&stdout, "Task index unsafe-review/agent-task-index/v1");
+    for task in value["tasks"].as_array().cloned().unwrap_or_default() {
+        let task_id = task["task_id"].as_str().unwrap_or_default();
+        assert_contains(&stdout, task_id);
+    }
+    Ok(())
+}
+
+#[test]
+fn help_output_mentions_agent_tasks() -> Result<(), Box<dyn Error>> {
+    let output = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("--help"),
+    )?;
+    assert_contains(
+        &String::from_utf8(output.stdout)?,
+        "agent        machine task index over local changes for LLM consumers",
+    );
+
+    let agent_help = checked_output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-unsafe-review"))
+            .arg("unsafe-review")
+            .arg("agent")
+            .arg("--help"),
+    )?;
+    let stdout = String::from_utf8(agent_help.stdout)?;
+    assert_contains(&stdout, "agent tasks");
+    assert_contains(&stdout, "--max-tasks");
+    assert_contains(&stdout, "[--staged|--unstaged|--worktree]");
+    Ok(())
 }

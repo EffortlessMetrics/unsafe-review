@@ -1,0 +1,22 @@
+{
+  "schema": "unsafe-review/consumer-parser-test/v1",
+  "consumer": "ub-review",
+  "version": "0.1.2",
+  "commit": "55e4fbab879b3a83c31f35cdc9f7e5cd99f0a6c8",
+  "parser_entrypoint": "src/sensors/unsafe_review.rs::read_unsafe_review_artifacts",
+  "source_extraction": "git archive of the pinned commit into a task-owned directory outside the checkout",
+  "commands": [
+    {
+      "command": "cargo test --locked --bin ub-review unsafe_review_artifacts_v1_gate_ingested",
+      "exit": 0,
+      "test_result": "1 passed; 0 failed; 0 ignored; 1061 filtered out"
+    },
+    {
+      "command": "cargo test --locked --bin ub-review comment_plan_envelope_accepts_additive_fields_and_retains_opaque_identity",
+      "exit": 0,
+      "test_result": "1 passed; 0 failed; 0 ignored; 1061 filtered out"
+    }
+  ],
+  "candidate_shape_check": "The installed candidate bundle for the exact candidate package set was checked against the real parser contract: unsafe-review-gate/v1 routes with advisory status and trust boundary, comment-plan.json schema 0.1 ingests, and card_id, operation_family, line/changed_line, and trust_boundary survive. This is a direct contract-shape check plus pinned parser tests, not a model-assisted ub-review run.",
+  "claim_boundary": "Consumer parser acceptance on the named pinned revision and selected candidate bundle only; no network, model call, comment posting, witness execution, safety, UB-free, Miri-clean, site-execution, or calibrated-accuracy claim."
+}

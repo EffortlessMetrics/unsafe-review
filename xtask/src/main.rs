@@ -25,6 +25,7 @@ mod ci_lanes;
 mod ci_routing_contract;
 mod ci_test;
 mod cleanup_auditor;
+mod cli_command;
 mod command_args;
 mod commands;
 mod corpus_backstop;
@@ -43,11 +44,16 @@ mod external_pilots;
 mod first_hour;
 mod fixture_surfaces;
 mod fuzz_artifact_checks;
+mod latency_baseline;
 mod lsp_smoke;
 mod markdown;
 mod public_badges;
 mod public_surfaces;
+#[cfg(test)]
+mod qualification_manifest;
 mod real_pr_corpus;
+mod release_truth;
+mod seam_batch;
 mod self_unsafe;
 mod source_sync;
 mod source_truth_ledgers;
@@ -74,6 +80,11 @@ use support_tiers::{
     SUPPORT_SUMMARY_DOC, SUPPORT_SUMMARY_REQUIRED_PHRASES, check_support_summary_text,
     check_support_tiers_text, support_capability_from_row, support_summary_posture_from_row,
     support_tier_from_row,
+};
+
+#[cfg(test)]
+use release_truth::{
+    check_release_truth_texts, parse_release_truth_text, release_versions_in_line,
 };
 
 #[cfg(test)]
@@ -885,6 +896,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             fixture_surfaces::check_surface_determinism()?;
             real_pr_corpus::check()?;
             corpus_partitions::check()?;
+            seam_batch::check()?;
             evidence_loss_challenges::check()?;
             external_pilots::check()?;
             check_dogfood()?;
@@ -947,7 +959,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             fixture_surfaces::check_surface_determinism()
         }
         commands::XtaskCommand::CheckRealPrCorpus => real_pr_corpus::check(),
+        commands::XtaskCommand::CheckReleaseTruth => release_truth::check_release_truth(),
         commands::XtaskCommand::CheckCorpusPartitions => corpus_partitions::check(),
+        commands::XtaskCommand::CheckSeamBatch => seam_batch::check(),
         commands::XtaskCommand::CheckEvidenceLossChallenges => evidence_loss_challenges::check(),
         commands::XtaskCommand::CheckExternalPilots => external_pilots::check(),
         commands::XtaskCommand::ExternalPilotRollup => external_pilot_rollup::write(),
@@ -958,6 +972,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         commands::XtaskCommand::CheckLocalRun(id) => check_dispatch::run_named_check(&id, false),
         commands::XtaskCommand::LspSmoke => lsp_smoke::run(&root),
+        commands::XtaskCommand::LatencyBaseline(raw_args) => {
+            let baseline_args = latency_baseline::LatencyBaselineArgs::parse(&raw_args)?;
+            latency_baseline::run(&root, &baseline_args)
+        }
         commands::XtaskCommand::DogfoodExec(raw_args) => {
             let exec_args = dogfood_exec::DogfoodExecArgs::parse(&raw_args)?;
             dogfood_exec::run(&exec_args)
@@ -983,7 +1001,7 @@ fn print_help() {
 /// command list; the trailing note records that classification.
 fn help_text() -> String {
     format!(
-        "xtask options before command: [--workspace-root <path>] (or {WORKSPACE_ROOT_ENV})\nxtask commands: check-pr, check-docs, check-policy, check-support-tiers, check-fixtures, check-calibration, check-dogfood, check-fuzz, cleanup-audit, check-doc-artifacts, check-work-specs, check-subagent-briefs, check-subagent-results, check-docs-automation, check-spec-status, check-public-surfaces, check-package-boundary, check-ci-lanes, ci-test (run structured tests), ci-test-validate <dir> (validate structured diagnostics), check-advisory-artifacts <dir>, check-first-pr-artifacts <dir>, check-manual-candidate-examples, check-first-hour, dogfood-usefulness, external-pilot-rollup, lsp-smoke, sync-calibration-snapshot, source-divergence, check-source-sync, bless-goldens [fixture ...], corpus-backstop [--out <path>], check-corpus-backstop-schema <path>, corpus-usefulness [--out <path>], check-corpus-usefulness-schema <path>, check-detector-contracts, check-self-unsafe, check-stance-decisions, check-stance-coverage, check-spec-coverage, check-fixture-surface-parity, check-surface-determinism, check-real-pr-corpus, check-corpus-partitions, check-evidence-loss-challenges, check-external-pilots, check-local [--base <ref>] [--format human|json] [--out <path>], dogfood-exec [--target <id>] [--include-holdout] [--work-dir <path>] [--max-cards <N>] [--strict] [--clean] [--timeout <secs>], workflow-pin-sync [--check] [--write] [--format human|json]\nnot listed: check-goals (deprecated compatibility) and check-local-run (internal subprocess plumbing); both remain parseable"
+        "xtask options before command: [--workspace-root <path>] (or {WORKSPACE_ROOT_ENV})\nxtask commands: check-pr, check-docs, check-policy, check-support-tiers, check-fixtures, check-calibration, check-dogfood, check-fuzz, cleanup-audit, check-doc-artifacts, check-work-specs, check-subagent-briefs, check-subagent-results, check-docs-automation, check-spec-status, check-public-surfaces, check-package-boundary, check-ci-lanes, ci-test (run structured tests), ci-test-validate <dir> (validate structured diagnostics), check-advisory-artifacts <dir>, check-first-pr-artifacts <dir>, check-manual-candidate-examples, check-first-hour, dogfood-usefulness, external-pilot-rollup, lsp-smoke, latency-baseline [--out <path>] [--runs <N>] [--skip-lsp] [--skip-repo], sync-calibration-snapshot, source-divergence, check-source-sync, bless-goldens [fixture ...], corpus-backstop [--out <path>], check-corpus-backstop-schema <path>, corpus-usefulness [--out <path>], check-corpus-usefulness-schema <path>, check-detector-contracts, check-self-unsafe, check-stance-decisions, check-stance-coverage, check-spec-coverage, check-fixture-surface-parity, check-surface-determinism, check-real-pr-corpus, check-release-truth, check-corpus-partitions, check-seam-batch, check-evidence-loss-challenges, check-external-pilots, check-local [--base <ref>] [--format human|json] [--out <path>], dogfood-exec [--target <id>] [--include-holdout] [--work-dir <path>] [--max-cards <N>] [--strict] [--clean] [--timeout <secs>], workflow-pin-sync [--check] [--write] [--format human|json]\nnot listed: check-goals (deprecated compatibility) and check-local-run (internal subprocess plumbing); both remain parseable"
     )
 }
 
@@ -2355,8 +2373,7 @@ fn run_unsafe_review(args: impl IntoIterator<Item = OsString>) -> Result<(), Str
         .map(|arg| arg.to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    let output = Command::new("cargo")
-        .args(["run", "--locked", "-p", "unsafe-review", "--"])
+    let output = cli_command::command()
         .args(&args)
         .output()
         .map_err(|err| format!("failed to run unsafe-review {display_args}: {err}"))?;
@@ -5581,6 +5598,7 @@ fn fixture_known_operation_family(operation_family: &str) -> bool {
             | "unsafe_impl_send_sync"
             | "ffi"
             | "static_mut"
+            | "union_field_read"
             | "inline_asm"
             | "target_feature"
             | "panic_from_safe_js"
@@ -6721,12 +6739,22 @@ fn parse_fixture_reach_claim(summary: &str) -> Option<FixtureReachClaim<'_>> {
 }
 
 fn parse_related_test_reach(summary: &str) -> Option<(usize, &str)> {
-    let (count, rest) = summary.split_once(" related test file(s) mention owner `")?;
-    let owner = rest.strip_suffix('`')?;
-    if owner.trim().is_empty() {
-        return None;
+    // Accept the current singular/plural summaries. The legacy
+    // "N related test file(s) mention owner" shape is retired: goldens no
+    // longer contain it.
+    for infix in [
+        " related test file mentions owner `",
+        " related test files mention owner `",
+    ] {
+        if let Some((count, rest)) = summary.split_once(infix) {
+            let owner = rest.strip_suffix('`')?;
+            if owner.trim().is_empty() {
+                return None;
+            }
+            return Some((count.parse().ok()?, owner));
+        }
     }
-    Some((count.parse().ok()?, owner))
+    None
 }
 
 fn reject_fixture_reach_overclaim(
@@ -6878,6 +6906,7 @@ fn summary_is_contract_missing(summary: &str) -> bool {
 
 fn summary_is_discharge_missing(summary: &str) -> bool {
     summary == "Missing visible local guard for inferred safety obligations"
+        || summary.starts_with("Missing visible local guard for inferred safety obligations: ")
 }
 
 fn summary_is_witness_missing(summary: &str) -> bool {
@@ -9423,6 +9452,503 @@ jobs:
         Ok(())
     }
 
+    fn release_truth_authority_fixture(tag_pending: bool, release_pending: bool) -> String {
+        let tag_block = if tag_pending {
+            "[tag]\nexists = false\n".to_string()
+        } else {
+            "[tag]\nexists = true\ntarget = \"f1eda818\"\n".to_string()
+        };
+        let release_block = if release_pending {
+            "[github_release]\nexists = false\n".to_string()
+        } else {
+            "[github_release]\nexists = true\npublished_at = \"2026-09-17T05:57:40Z\"\n".to_string()
+        };
+        [
+            "schema_version = \"1.0\"".to_string(),
+            "workspace_version = \"0.3.8\"".to_string(),
+            "public_source_commit = \"f1eda818\"".to_string(),
+            "installed_smoke_receipt = \"3a398710dd97fd941576968ee6ad38ae0c24dfc394843c634e51bab4bbff7b4c\""
+                .to_string(),
+            "[workbench]\nversion = \"0.3.8\"\navailability = \"unpublished-swarm-main\"\n"
+                .to_string(),
+            "[crates_io]\nversion = \"0.5.0\"\nunsafe_review_core = \"published\"\nunsafe_review_cli = \"published\"\nunsafe_review = \"published\"\n"
+                .to_string(),
+            tag_block,
+            release_block,
+        ]
+        .join("\n")
+    }
+
+    fn release_truth_corrected_panels() -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![
+            (
+                "README.md",
+                "release-row",
+                "| Current release | [Changelog](CHANGELOG.md) (latest crates.io 0.5.0; latest GitHub Release v0.5.0; advisory-only, 0.x.y) |",
+            ),
+            (
+                "docs/status/SUPPORT_SUMMARY.md",
+                "public-release-claim",
+                "The last public release is `v0.5.0` (2026-09-17); post-release candidate work on Swarm main is unfrozen again.",
+            ),
+            (
+                "docs/status/RELEASE_COMPATIBILITY.md",
+                "distribution-posture",
+                "In public `v0.5.0`, `pr` is the preferred first-use entrypoint. The three published packages are `0.5.0` (2026-09-17). Tag `v0.5.0` exists and points at `f1eda818`.",
+            ),
+            (
+                "docs/status/RELEASE_DOCS_MATRIX.md",
+                "availability-matrix",
+                "| First-use CLI | docs | Experimental | Current bundle ships in public v0.5.0; GitHub Release `v0.5.0` published 2026-09-17T05:57:40Z |",
+            ),
+        ]
+    }
+
+    #[test]
+    fn release_truth_accepts_corrected_panels() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        check_release_truth_texts(&truth, &release_truth_corrected_panels())
+    }
+
+    #[test]
+    fn release_truth_rejects_stale_prior_release_claim() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let panels = [(
+            "docs/status/SUPPORT_SUMMARY.md",
+            "public-release-claim",
+            "The last public release is v0.4.0.",
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err("stale v0.4.0-as-current claim should fail".to_string());
+        };
+        assert!(err.contains("docs/status/SUPPORT_SUMMARY.md"));
+        assert!(err.contains("public-release-claim"));
+        assert!(err.contains("stale prior-release version"));
+        assert!(err.contains("0.4.0"));
+        assert!(err.contains("0.5.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_extractor_accepts_sentence_end_rejects_four_part() -> Result<(), String> {
+        let sentence_end = release_versions_in_line("The last public release is v0.4.0.");
+        if sentence_end != vec!["0.4.0".to_string()] {
+            return Err(format!(
+                "sentence-end version should extract exactly [`0.4.0`], got {sentence_end:?}"
+            ));
+        }
+        let four_part = release_versions_in_line("Internal build 0.4.0.1 is not a release.");
+        if !four_part.is_empty() {
+            return Err(format!(
+                "four-part version should extract nothing, got {four_part:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_claimed_but_absent_tag() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(true, false),
+        )?;
+        let Err(err) = check_release_truth_texts(&truth, &release_truth_corrected_panels()) else {
+            return Err("claimed-but-absent tag should fail".to_string());
+        };
+        assert!(err.contains("docs/status/RELEASE_COMPATIBILITY.md"));
+        assert!(err.contains("distribution-posture"));
+        assert!(err.contains("claims tag `v0.5.0`"));
+        assert!(err.contains("records the tag as pending"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_claimed_but_absent_release() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, true),
+        )?;
+        let Err(err) = check_release_truth_texts(&truth, &release_truth_corrected_panels()) else {
+            return Err("claimed-but-absent GitHub Release should fail".to_string());
+        };
+        assert!(err.contains("README.md"));
+        assert!(err.contains("release-row"));
+        assert!(err.contains("claims GitHub Release `v0.5.0`"));
+        assert!(err.contains("records no published release"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_accepts_genuine_pending_tag_and_release() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(true, true),
+        )?;
+        let panels = [
+            (
+                "README.md",
+                "release-row",
+                "| Current release | `v0.5.0` pending crates.io indexing; GitHub Release `v0.5.0` pending publication |",
+            ),
+            (
+                "docs/status/SUPPORT_SUMMARY.md",
+                "public-release-claim",
+                "The last public release is `v0.5.0` (pending announcement post).",
+            ),
+            (
+                "docs/status/RELEASE_COMPATIBILITY.md",
+                "distribution-posture",
+                "In public `v0.5.0`, tag `v0.5.0` pending creation; the three published packages are `0.5.0` (2026-09-17).",
+            ),
+            (
+                "docs/status/RELEASE_DOCS_MATRIX.md",
+                "availability-matrix",
+                "Current bundle ships in public v0.5.0; GitHub Release `v0.5.0` pending publication.",
+            ),
+        ];
+        check_release_truth_texts(&truth, &panels)
+    }
+
+    #[test]
+    fn release_truth_rejects_unrelated_unavailable_tag_claim() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(true, false),
+        )?;
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            "Tag `v0.5.0` exists and points at `f1eda818`; the old mirror list is unavailable until Friday.",
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err(
+                "tag claim with only an unrelated unavailable note should fail".to_string(),
+            );
+        };
+        assert!(err.contains("docs/status/RELEASE_COMPATIBILITY.md"));
+        assert!(err.contains("distribution-posture"));
+        assert!(err.contains("claims tag `v0.5.0`"));
+        assert!(err.contains("records the tag as pending"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_unrelated_unavailable_release_claim() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, true),
+        )?;
+        let panels = [(
+            "docs/status/RELEASE_DOCS_MATRIX.md",
+            "availability-matrix",
+            "Current bundle ships in public v0.5.0; GitHub Release `v0.5.0` published 2026-09-17T05:57:40Z. The playground is unavailable this weekend.",
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err(
+                "release claim with only an unrelated unavailable note should fail".to_string(),
+            );
+        };
+        assert!(err.contains("docs/status/RELEASE_DOCS_MATRIX.md"));
+        assert!(err.contains("availability-matrix"));
+        assert!(err.contains("claims GitHub Release `v0.5.0`"));
+        assert!(err.contains("records no published release"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_ignores_dev_tooling_install_line() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let mut panels = release_truth_corrected_panels();
+        let readme = panels
+            .iter()
+            .position(|(surface, _, _)| *surface == "README.md")
+            .ok_or_else(|| "corrected panels should include README.md".to_string())?;
+        let with_tooling = format!(
+            "{}\nInstall dev tooling via `cargo install cargo-nextest --version 0.0.72`.",
+            panels[readme].2
+        );
+        let readme_field = panels[readme].1;
+        panels[readme] = ("README.md", readme_field, with_tooling.as_str());
+        check_release_truth_texts(&truth, &panels)
+            .map_err(|err| format!("dev-tooling install line should not extract a claim: {err}"))
+    }
+
+    #[test]
+    fn release_truth_accepts_historical_sha_outside_tag_window() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let mut panels = release_truth_corrected_panels();
+        let compat = panels
+            .iter()
+            .position(|(surface, _, _)| *surface == "docs/status/RELEASE_COMPATIBILITY.md")
+            .ok_or_else(|| {
+                "corrected panels should include RELEASE_COMPATIBILITY.md".to_string()
+            })?;
+        let padding = " ".repeat(64);
+        let with_history = format!(
+            "{}\nPrior notes pinned `deadbeef` on 2026-05-01; tag `v0.5.0` points at `f1eda818`.{padding}`aaaaaaaa`",
+            panels[compat].2
+        );
+        let compat_field = panels[compat].1;
+        panels[compat] = (
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            compat_field,
+            with_history.as_str(),
+        );
+        check_release_truth_texts(&truth, &panels).map_err(|err| {
+            format!("historical and far-window SHAs should not fail the tag check: {err}")
+        })
+    }
+
+    #[test]
+    fn release_truth_scopes_tag_sha_window_at_boundary() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let claim_line = "In public `v0.5.0`, the three published packages are `0.5.0`.";
+        // `deadbeef` starts exactly at the window edge (excluded).
+        let outside = format!("Tag `v0.5.0`{}`deadbeef`", " ".repeat(46));
+        let outside_text = format!("{claim_line}\n{outside}");
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            outside_text.as_str(),
+        )];
+        check_release_truth_texts(&truth, &panels).map_err(|err| {
+            format!("SHA starting at the window edge should be out of scope: {err}")
+        })?;
+        // One byte nearer (inside the window) the wrong SHA must fail.
+        let inside = format!("Tag `v0.5.0`{}`deadbeef`", " ".repeat(45));
+        let inside_text = format!("{claim_line}\n{inside}");
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            inside_text.as_str(),
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err("wrong SHA inside the tag window should fail".to_string());
+        };
+        assert!(err.contains("claims tag target `deadbeef`"));
+        assert!(err.contains("f1eda818"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_scopes_pending_exemption_to_claim_clause() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(true, false),
+        )?;
+        let claim_line = "In public `v0.5.0`, the three published packages are `0.5.0`.";
+        // `pending` adjacent to the tag claim exempts the line.
+        let adjacent = format!("Tag `v0.5.0`{}pending creation.", " ".repeat(10));
+        let adjacent_text = format!("{claim_line}\n{adjacent}");
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            adjacent_text.as_str(),
+        )];
+        check_release_truth_texts(&truth, &panels)
+            .map_err(|err| format!("adjacent pending note should exempt the tag claim: {err}"))?;
+        // `pending` far outside the claim clause must not exempt.
+        let distant = format!("Tag `v0.5.0`{}pending creation.", " ".repeat(40));
+        let distant_text = format!("{claim_line}\n{distant}");
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            distant_text.as_str(),
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err("distant pending note should not exempt the tag claim".to_string());
+        };
+        assert!(err.contains("claims tag `v0.5.0`"));
+        assert!(err.contains("records the tag as pending"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_wrong_tag_target() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let panels = [(
+            "docs/status/RELEASE_COMPATIBILITY.md",
+            "distribution-posture",
+            "In public `v0.5.0`, `pr` is the preferred first-use entrypoint. Tag `v0.5.0` exists and points at `aaaaaaaa`.",
+        )];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err("wrong tag target should fail".to_string());
+        };
+        assert!(err.contains("RELEASE_COMPATIBILITY.md"));
+        assert!(err.contains("distribution-posture"));
+        assert!(err.contains("f1eda818"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_cross_panel_disagreement() -> Result<(), String> {
+        let truth = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_authority_fixture(false, false),
+        )?;
+        let panels = [
+            (
+                "README.md",
+                "release-row",
+                "| Current release | [Changelog](CHANGELOG.md) (latest crates.io 0.5.0; latest GitHub Release v0.5.0; advisory-only, 0.x.y) |",
+            ),
+            (
+                "docs/status/SUPPORT_SUMMARY.md",
+                "public-release-claim",
+                "The last public release is `v0.4.0` (2026-09-17).",
+            ),
+        ];
+        let Err(err) = check_release_truth_texts(&truth, &panels) else {
+            return Err("cross-panel disagreement should fail".to_string());
+        };
+        assert!(err.contains("release panels disagree"));
+        assert!(err.contains("README.md"));
+        assert!(err.contains("release-row"));
+        assert!(err.contains("SUPPORT_SUMMARY.md"));
+        assert!(err.contains("public-release-claim"));
+        assert!(err.contains("0.4.0"));
+        assert!(err.contains("0.5.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_truth_rejects_authority_missing_required_field() -> Result<(), String> {
+        let text = release_truth_authority_fixture(false, false)
+            .replace("published_at = \"2026-09-17T05:57:40Z\"\n", "");
+        let Err(err) = parse_release_truth_text("policy/release-truth.toml", &text) else {
+            return Err("authority missing published_at should fail".to_string());
+        };
+        assert!(err.contains("policy/release-truth.toml"));
+        assert!(err.contains("published_at"));
+        Ok(())
+    }
+
+    fn release_truth_simulated_bump_authority(tag_pending: bool, release_pending: bool) -> String {
+        let tag_block = if tag_pending {
+            "[tag]\nexists = false\n".to_string()
+        } else {
+            "[tag]\nexists = true\ntarget = \"aa51ed60\"\n".to_string()
+        };
+        let release_block = if release_pending {
+            "[github_release]\nexists = false\n".to_string()
+        } else {
+            "[github_release]\nexists = true\npublished_at = \"2026-10-31T12:00:00Z\"\n".to_string()
+        };
+        [
+            "schema_version = \"1.0\"".to_string(),
+            "workspace_version = \"0.3.8\"".to_string(),
+            "public_source_commit = \"aa51ed60\"".to_string(),
+            "installed_smoke_receipt = \"3a398710dd97fd941576968ee6ad38ae0c24dfc394843c634e51bab4bbff7b4c\""
+                .to_string(),
+            "[workbench]\nversion = \"0.3.8\"\navailability = \"unpublished-swarm-main\"\n"
+                .to_string(),
+            "[crates_io]\nversion = \"0.6.0\"\nunsafe_review_core = \"published\"\nunsafe_review_cli = \"published\"\nunsafe_review = \"published\"\n"
+                .to_string(),
+            tag_block,
+            release_block,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn release_truth_simulated_bump_fails_loud_on_stale_panels() -> Result<(), String> {
+        let bumped = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_simulated_bump_authority(false, false),
+        )?;
+        let Err(err) = check_release_truth_texts(&bumped, &release_truth_corrected_panels()) else {
+            return Err("simulated 0.6.0 bump against 0.5.0 panels should fail".to_string());
+        };
+        assert!(err.contains("README.md"));
+        assert!(err.contains("release-row"));
+        assert!(err.contains("stale prior-release version"));
+        assert!(err.contains("0.5.0"));
+        assert!(err.contains("0.6.0"));
+        let pending = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_simulated_bump_authority(true, true),
+        )?;
+        let panels = [
+            (
+                "README.md",
+                "release-row",
+                "| Current release | `v0.6.0` pending crates.io indexing; GitHub Release `v0.6.0` pending publication |",
+            ),
+            (
+                "docs/status/SUPPORT_SUMMARY.md",
+                "public-release-claim",
+                "The last public release is `v0.6.0` (pending announcement post).",
+            ),
+            (
+                "docs/status/RELEASE_COMPATIBILITY.md",
+                "distribution-posture",
+                "In public `v0.6.0`, tag `v0.6.0` pending creation; the three published packages are `0.6.0` (2026-10-31).",
+            ),
+            (
+                "docs/status/RELEASE_DOCS_MATRIX.md",
+                "availability-matrix",
+                "Current bundle ships in public v0.6.0; GitHub Release `v0.6.0` pending publication.",
+            ),
+        ];
+        check_release_truth_texts(&pending, &panels)
+            .map_err(|err| format!("simulated 0.6.0 pending transition should pass: {err}"))
+    }
+
+    #[test]
+    fn release_truth_simulated_bump_rejects_each_stale_panel() -> Result<(), String> {
+        let bumped = parse_release_truth_text(
+            "policy/release-truth.toml",
+            &release_truth_simulated_bump_authority(false, false),
+        )?;
+        for (surface, field, text) in release_truth_corrected_panels() {
+            let panels = [(surface, field, text)];
+            let Err(err) = check_release_truth_texts(&bumped, &panels) else {
+                return Err(format!(
+                    "simulated 0.6.0 bump should fail stale panel {surface} `{field}`"
+                ));
+            };
+            assert!(
+                err.contains(surface),
+                "stale-panel error should name surface {surface}, got: {err}"
+            );
+            assert!(
+                err.contains(field),
+                "stale-panel error should name field {field}, got: {err}"
+            );
+            assert!(
+                err.contains("stale prior-release version"),
+                "stale-panel error should report a stale prior-release version, got: {err}"
+            );
+            assert!(
+                err.contains("0.5.0"),
+                "stale-panel error should name the prior release 0.5.0, got: {err}"
+            );
+            assert!(
+                err.contains("0.6.0"),
+                "stale-panel error should name the current release 0.6.0, got: {err}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn first_pr_artifact_list_surfaces_include_full_bundle() -> Result<(), String> {
         public_surfaces::check_first_pr_artifact_list_surfaces()
@@ -10108,7 +10634,7 @@ jobs:
             "UR-raw-pointer-alignment-fixture-src-lib-rs-read-header-operation-raw_pointer_read-cast-header-8a1362456e39-pointer_validity-c1",
         )?;
         card["reach"] =
-            serde_json::Value::String("1 related test file(s) mention owner `other_owner`".into());
+            serde_json::Value::String("1 related test file mentions owner `other_owner`".into());
 
         let Err(err) = check_fixture_card_identity(
             "fixtures/raw_pointer_alignment/expected.cards.json",
@@ -11063,7 +11589,7 @@ jobs:
       "reach": {{
         "present": true,
         "state": "present",
-        "summary": "1 related test file(s) mention owner `read_header`"
+        "summary": "1 related test file mentions owner `read_header`"
       }},
       "witness": {{
         "present": false,
@@ -11078,7 +11604,7 @@ jobs:
   ],
   "contract": "Nearby `SAFETY:` comment was detected",
   "discharge": "No visible local guard detected",
-  "reach": "1 related test file(s) mention owner `read_header`",
+  "reach": "1 related test file mentions owner `read_header`",
   "witness": "No imported witness receipt was found",
   "next_action": "Add or expose the local guard that discharges the `raw_pointer_read` safety obligation.",
   "witness_routes": [
@@ -15012,12 +15538,25 @@ Snapshot reports:
 
     #[test]
     fn public_badge_endpoints_match_generated_repo_projection() -> Result<(), String> {
-        public_badges::check_generated_projection()
+        public_badges::check_fixture_projection()
     }
 
     #[test]
     fn public_surface_checker_validates_current_contract() -> Result<(), String> {
-        public_surfaces::check_impl().map(|_| ())
+        let calls = std::cell::Cell::new(0);
+        public_surfaces::check_impl_with_projection(|| {
+            calls.set(calls.get() + 1);
+            public_badges::check_fixture_projection()
+        })?;
+        assert_eq!(calls.get(), 1);
+        let err = match public_surfaces::check_impl_with_projection(|| {
+            Err("badge projection failed".to_string())
+        }) {
+            Err(err) => err,
+            Ok(_) => return Err("projection failure must fail public surfaces".to_string()),
+        };
+        assert_eq!(err, "badge projection failed");
+        Ok(())
     }
 
     #[test]
@@ -17257,6 +17796,131 @@ Snapshot reports:
                 .unwrap_or_default()
                 .contains("- Policy mode: `advisory`")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn top_card_operation_preserves_quoted_binding_and_checks_the_suffix() -> Result<(), String> {
+        let dir = first_pr_identity_fixture("unsafe-review-operation-quoted-binding")?;
+        let original = "unsafe { ptr.cast::<Header>().read() }";
+        let quoted = "unsafe { `ptr`.cast::<Header>().read() }";
+        for entry in fs::read_dir(&dir).map_err(|err| err.to_string())? {
+            let path = entry.map_err(|err| err.to_string())?.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("md" | "json" | "sarif")
+            ) {
+                let text = read_to_string(&path)?;
+                if text.contains(original) {
+                    fs::write(&path, text.replace(original, quoted))
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+        }
+        check_first_pr_artifacts(&dir)?;
+        let path = dir.join("github-summary.md");
+        let text = read_to_string(&path)?;
+        let changed = text.replacen(
+            &format!("- Operation: `{quoted}`"),
+            "- Operation: `unsafe { `ptr`.cast::<Other>().read() }`",
+            1,
+        );
+        assert_ne!(text, changed);
+        fs::write(&path, changed).map_err(|err| err.to_string())?;
+        let err = finish_first_pr_identity_error(&dir)?;
+        assert!(err.contains("top card `card-1` operation"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn compact_manual_guidance_requires_matching_full_instructions() -> Result<(), String> {
+        let dir = unique_temp_dir("unsafe-review-compact-manual-guidance")?;
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        write_one_manual_candidate_first_pr_artifacts(&dir)?;
+        let path = dir.join("github-summary.md");
+        let mut text = read_to_string(&path)?;
+        let start = text.find("- Oracle map:").ok_or("missing oracle map")?;
+        let end = text
+            .find("- Evidence refs:")
+            .ok_or("missing evidence count")?;
+        let link =
+            "- Before editing: see `pr-summary.md` for guidance and scope limits for `R4R2-S001`.";
+        text.replace_range(
+            start..end,
+            &format!(
+                "- Guidance: 1 fix option(s), 1 test target(s), 1 do-not-touch note(s)\n{link}\n"
+            ),
+        );
+        let write =
+            |file: &Path, contents: &str| fs::write(file, contents).map_err(|err| err.to_string());
+        write(&path, &text)?;
+        check_first_pr_artifacts(&dir)?;
+        for replacement in [
+            link.replace("R4R2-S001", "R4R2-S002"),
+            link.replace("pr-summary.md", "other.md"),
+            format!("{link}\n- First fix option: conflicting instruction"),
+            format!("{link}\n{link}"),
+        ] {
+            write(&path, &text.replace(link, &replacement))?;
+            assert!(check_first_pr_artifacts(&dir).is_err());
+        }
+        write(&path, &text)?;
+        let full_path = dir.join("pr-summary.md");
+        let full = read_to_string(&full_path)?;
+        write(
+            &full_path,
+            &full.replace("- First fix option:", "- Omitted:"),
+        )?;
+        assert!(finish_first_pr_identity_error(&dir)?.contains("First fix option"));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_github_summary_requires_matching_full_repro() -> Result<(), String> {
+        let dir = first_pr_identity_fixture("unsafe-review-compact-repro")?;
+        let path = dir.join("github-summary.md");
+        let mut text = read_to_string(&path)?;
+        let start = text
+            .find("- Hypothesis to confirm:")
+            .ok_or("missing hypothesis")?;
+        let end = text.find("- Missing evidence:").ok_or("missing evidence")?;
+        text.replace_range(start..end, concat!(
+            "- Hypothesis to confirm: static `guard_missing` ReviewCard. Confirm with external evidence before claiming observed runtime behavior.\n",
+            "- Minimal repro cue: See `pr-summary.md` for build steps and limitations for `card-1`.\n",
+        ));
+        let write =
+            |file: &Path, contents: &str| fs::write(file, contents).map_err(|err| err.to_string());
+        write(&path, &text)?;
+        check_first_pr_artifacts(&dir)?;
+        write(
+            &path,
+            &text.replace("See `pr-summary.md`", "See `other.md`"),
+        )?;
+        assert!(check_first_pr_artifacts(&dir).is_err());
+
+        write(&path, &text)?;
+        let full_path = dir.join("pr-summary.md");
+        let full = read_to_string(&full_path)?;
+        for (file, original) in [(&path, &text), (&full_path, &full)] {
+            let duplicate =
+                original.replacen("- ID: `card-1`", "- Top card: `card-1`\n- ID: `card-1`", 1);
+            write(file, &duplicate)?;
+            let error = check_first_pr_artifacts(&dir)
+                .err()
+                .ok_or("duplicate ID accepted")?;
+            assert!(error.contains("exactly one top ReviewCard id"), "{error}");
+            write(file, original)?;
+        }
+        write(
+            &full_path,
+            &full.replacen("- ID: `card-1`", "- ID: `card-2`", 1),
+        )?;
+        assert!(check_first_pr_artifacts(&dir).is_err());
+        write(
+            &full_path,
+            &full.replace("- Minimal repro cue:", "- Omitted:"),
+        )?;
+        assert!(finish_first_pr_identity_error(&dir)?.contains("minimal repro"));
         Ok(())
     }
 
@@ -23334,6 +23998,9 @@ review_after = "2026-08-01"
         let path = dir.join("review-kit.json");
         let mut review_kit = parse_json_file(&path)?;
         let handoff = manual_candidate_handoff_fixture();
+        let queue = &mut review_kit["handoff"]["repair_queues"]["manual_candidate"];
+        queue["manual_candidates"] = serde_json::json!(1);
+        queue["queued_candidates"] = serde_json::json!(1);
         review_kit["handoff"]["manual_candidates"] = serde_json::json!({
             "artifact": "manual-candidates.json",
             "manual_candidates": 1,

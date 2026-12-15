@@ -5,6 +5,7 @@ import test from "node:test";
 
 import {
   BundleParseError,
+  actionableDiagnostics,
   capDiagnosticsPerFile,
   diagnosticsByFile,
   diagnosticCapSummaries,
@@ -15,6 +16,11 @@ import {
   resolveWorkspaceFilePath,
   supportedDiagnosticSeverity,
 } from "../bundle";
+
+const SAVED_BUNDLE_PATH = path.resolve(
+  __dirname,
+  "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
+);
 
 const MINIMAL_BUNDLE = {
   schema_version: "0.1",
@@ -132,6 +138,27 @@ test("parseBundle returns diagnostics, hovers, and code actions", () => {
   assert.deepEqual(result.warnings, ["code_action #0 uses legacy 0.1 action shape"]);
 });
 
+test("actionableDiagnostics keeps flagged and legacy entries only", () => {
+  const base = MINIMAL_BUNDLE.diagnostics[0];
+  const bundle = {
+    ...MINIMAL_BUNDLE,
+    diagnostics: [
+      { ...base, card_id: "UR-open", actionable: true },
+      { ...base, card_id: "UR-closed", actionable: false },
+      { ...base, card_id: "UR-legacy" },
+    ],
+  };
+  const result = parseBundle(JSON.stringify(bundle));
+  assert.deepEqual(
+    result.diagnostics.map((diag) => diag.actionable),
+    [true, false, undefined],
+  );
+  assert.deepEqual(
+    actionableDiagnostics(result.diagnostics).map((diag) => diag.cardId),
+    ["UR-open", "UR-legacy"],
+  );
+});
+
 test("parseBundle preserves canonical 0.2 action semantics", () => {
   const analysis = { analysis_id: "analysis-1", generation: 1, tool_version: "0.3.8", scope: "diff", state: "current" };
   const canonical = {
@@ -242,14 +269,23 @@ test("canonical hovers reject cross-card or cross-analysis identity drift", () =
   assert.match(wrongAnalysis.warnings[0], /inconsistent canonical identity/);
 });
 
+test("canonical hovers and actions accept reordered analysis fields", async () => {
+  const bundle = JSON.parse(await readFile(SAVED_BUNDLE_PATH, "utf8"));
+  // The saved hover already uses a different key order from the bundle.
+  // Reorder the bundle too so the action payload, command and packet differ.
+  bundle.analysis = Object.fromEntries(Object.entries(bundle.analysis).reverse());
+  const result = parseBundle(JSON.stringify(bundle));
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.hovers[0].contents, bundle.hovers[0].contents);
+  assert.equal(result.codeActions.length, bundle.code_actions.length);
+});
+
 test("parseBundle preserves the committed canonical saved diagnostic fields", async () => {
-  const fixturePath = path.resolve(
-    __dirname,
-    "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
-  );
-  const result = parseBundle(await readFile(fixturePath, "utf8"));
+  const result = parseBundle(await readFile(SAVED_BUNDLE_PATH, "utf8"));
+  assert.deepEqual(result.warnings, []);
   const diagnostic = result.diagnostics[0];
   assert.ok(diagnostic);
+  assert.equal(result.hovers[0].cardId, diagnostic.cardId);
   assert.equal(diagnostic.code, "guard_missing");
   assert.equal(diagnostic.severity, 2);
   assert.equal(diagnostic.coverage?.baselineState, "new");
@@ -258,7 +294,7 @@ test("parseBundle preserves the committed canonical saved diagnostic fields", as
   assert.equal(diagnostic.coverage?.contractCoverage, "present");
   assert.equal(diagnostic.coverage?.guardCoverage, "missing");
   assert.equal(diagnostic.coverage?.manualContext, "absent");
-  assert.equal(diagnostic.coverage?.testReachCoverage, "missing");
+  assert.equal(diagnostic.coverage?.testReachCoverage, "present");
   assert.equal(diagnostic.coverage?.witnessReceiptCoverage, "missing");
   assert.equal(diagnostic.missingEvidence?.length, 2);
   assert.equal(diagnostic.hazards?.length, 4);
@@ -278,11 +314,7 @@ test("parseBundle preserves the committed canonical saved diagnostic fields", as
 });
 
 test("canonical available actions require matching capabilities and trust boundary", async () => {
-  const fixturePath = path.resolve(
-    __dirname,
-    "../../../../fixtures/raw_pointer_alignment/expected.lsp.json",
-  );
-  const original = JSON.parse(await readFile(fixturePath, "utf8"));
+  const original = JSON.parse(await readFile(SAVED_BUNDLE_PATH, "utf8"));
 
   const noRoute = structuredClone(original);
   noRoute.diagnostics[0].witness_routes = [];

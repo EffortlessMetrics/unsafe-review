@@ -1,36 +1,44 @@
 # Release documentation and support matrix
 
-Audited 2026-09-16 against the frozen 0.4.0 candidate (swarm cutline
-`785e032d`, source candidate branch `release/0.4.0`) and the public
-source-of-record release `v0.3.8` (`2026-06-18`). This is a documentation
-inventory, not a candidate qualification or publication decision. The
-experimental/unavailable posture below is unchanged; every surface row was
-re-checked and still holds (MSRV floor 1.98, parser 0.0.350, all link targets
-present, schema identities unchanged).
+Audited 2026-11-03 against swarm `origin/main` at
+`a5c1cffdc7ee36486abb3fdb88946303e216e9d6` and the public source-of-record
+release `v0.5.0` (`2026-09-17`). This is a documentation inventory, not a
+candidate qualification or publication decision. The experimental/unavailable
+posture below is unchanged; every surface row was re-checked and still holds
+(MSRV floor is now 1.98, parser 0.0.350, all link targets present, schema
+identities unchanged).
 
-The [dependency ledger](DEPENDENCY_FREEZE.md) is now the active 0.4.0 freeze
-record. This audit records documentation posture only; it does not rerun
-freeze receipts.
+The [dependency ledger](DEPENDENCY_FREEZE.md) remains an inactive draft,
+refreshed separately to the `b2d7bbff` snapshot. This audit does not activate
+a freeze or rerun its receipts.
 
 ## Availability vocabulary
 
 | Label | Meaning |
 | --- | --- |
 | Swarm main | Present in the unpublished workbench checkout; not a public release claim. |
-| Public v0.3.8 | Available from the last published source/release surface. |
+| Public v0.5.0 | Available from the last published source/release surface. |
 | Unavailable | Do not instruct users to acquire or depend on it. |
 | Deferred | Intentionally outside the current documented surface. |
 
-The candidate version is frozen at `0.4.0`. The
-[frozen cutline](RELEASE_CUTLINE.md) and active dependency ledger carry the
-exact SHAs; this documentation snapshot repins nothing.
+The 0.6.0 candidate is prepared on source branch `release/0.6-candidate` from
+the history-preserving swarm import; it remains unpublished and not
+independently reviewed or published. Bounded package and installed
+qualification evidence is recorded in
+[release preparation](../releases/0.6.0-release-preparation.md). The
+workbench delivery inventory remains
+[`UNSAFE-REVIEW-CUTLINE-2401.toml`](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401.toml)
+([summary](../../plans/release-cutline/UNSAFE-REVIEW-CUTLINE-2401-SUMMARY.md)).
+The
+[superseded 1915 cutline snapshot](RELEASE_CUTLINE.md) and dependency ledger retain their own
+audited inputs; neither is repinned or frozen by this documentation snapshot.
 
 ## Stale-claim matrix
 
 | Surface | User-facing source | Current posture | Availability | Proof / limits |
 | --- | --- | --- | --- | --- |
-| First-use CLI | [`FIRST_USE.md`](../FIRST_USE.md), [`FIRST_HOUR.md`](../FIRST_HOUR.md), [`README.md`](../../README.md) | Experimental, advisory | Top-level preview-only `init`, the bounded action-first `pr` front panel, `doctor`, `explain`, `context`, and saved artifacts ship in public v0.4.0; newer Swarm main work stays unpublished until separately qualified | `check-pr` and CLI e2e; `first-pr` remains the detailed compatibility route; no witness execution, source edits, automatic comments, blocking policy, or safety claim |
-| Review bundle | [`FIRST_USE.md`](../FIRST_USE.md), [`PR_CI.md`](../ci/PR_CI.md) | Experimental, fixture/workflow-backed | Current bundle ships in public v0.4.0; newer Swarm main work stays unpublished until separately qualified | `check-first-pr-artifacts` and surface parity; tokmd rendering is not claimed by the producer alone |
+| First-use CLI | [`FIRST_USE.md`](../FIRST_USE.md), [`FIRST_HOUR.md`](../FIRST_HOUR.md), [`README.md`](../../README.md) | Experimental, advisory | Top-level preview-only `init`, the bounded action-first `pr` front panel, `doctor`, `explain`, `context`, and saved artifacts ship in public v0.5.0; newer Swarm main work stays unpublished until separately qualified | `check-pr` and CLI e2e; `first-pr` remains the detailed compatibility route; no witness execution, source edits, automatic comments, blocking policy, or safety claim |
+| Review bundle | [`FIRST_USE.md`](../FIRST_USE.md), [`PR_CI.md`](../ci/PR_CI.md) | Experimental, fixture/workflow-backed | Current bundle ships in public v0.5.0; newer Swarm main work stays unpublished until separately qualified | `check-first-pr-artifacts` and surface parity; tokmd rendering is not claimed by the producer alone |
 | Saved LSP / agent packet | [`saved-lsp-json.md`](../editor/saved-lsp-json.md), [`agent-repair-workflow.md`](../explanation/agent-repair-workflow.md) | Experimental, read-only | Swarm main; no live-server or published-editor availability claim | Canonical ReviewCard projection; no source edits, witness execution, or repair success |
 | VS Code / Open VSX | [`editor-extension.md`](../deferred/editor-extension.md), [`extension-mvp.md`](../editor/extension-mvp.md) | Experimental saved-bundle MVP; live client deferred | Swarm main packaging only; marketplace listings unavailable | Packaging and extension smoke lanes; no Marketplace/Open VSX publication |
 | GitHub Action | [`github-action.md`](../ci/github-action.md) | Advisory integration surface | Candidate/source availability must be checked separately; public `v1` is unavailable | No automatic comments or default blocking; do not imply `@v1` resolves |
@@ -41,10 +49,10 @@ exact SHAs; this documentation snapshot repins nothing.
 
 ## First-use contract
 
-The public `v0.3.8` installation path remains:
+The public `v0.5.0` installation path is:
 
 ```text
-install the public v0.4.0 CLI
+install the public v0.5.0 CLI
 → doctor
 → pr
 → open the public release's reviewer summary
@@ -54,12 +62,11 @@ install the public v0.4.0 CLI
 ```
 
 For an explicitly identified unpublished swarm checkout, optional top-level
-`init` previews repository adoption before `doctor` and `pr`; the integrated
-`pr` route opens the bounded action-first front panel. `init` applies no
-workflow or configuration, and explicit `--out` writes only the proposal JSON
-in the selected directory. It is separate from `baseline init` and is absent
-from the public `v0.3.8` parser linked in the
-[compatibility receipt](RELEASE_COMPATIBILITY.md#cli-and-distribution-posture).
+`init` previews repository adoption before `doctor` and `pr` (ships since
+0.4.0, carried in 0.5.0); the integrated `pr` route opens the bounded
+action-first front panel. `init` applies no workflow or configuration, and
+explicit `--out` writes only the proposal JSON in the selected directory. It
+is separate from `baseline init`.
 Installed candidate commands still require #1921 qualification. Editor,
 Action, marketplace, and publication surfaces retain their experimental or
 unavailable wording until their receipts independently prove otherwise.

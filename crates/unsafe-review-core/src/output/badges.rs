@@ -260,7 +260,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         let main = parse_json(&main)?;
@@ -325,7 +328,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         let main = parse_json(&main)?;
@@ -388,7 +394,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         let main = parse_json(&main)?;
@@ -444,7 +453,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         let main = parse_json(&main)?;
@@ -502,7 +514,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, _plus) = render(&output);
         let main = parse_json(&main)?;
@@ -542,7 +557,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         let main = parse_json(&main)?;
@@ -582,7 +600,10 @@ mod tests {
             },
             cards: Vec::new(),
             diff_scoped_files: BTreeSet::new(),
+            unresolved_diff_files: BTreeSet::new(),
+            rejected_diff_files: BTreeSet::new(),
             coverage_snapshot: BTreeMap::new(),
+            local_source: None,
         };
         let (main, plus) = render(&output);
         assert_badge_endpoint_contract("unsafe-review", "unsafe_review", &main)?;

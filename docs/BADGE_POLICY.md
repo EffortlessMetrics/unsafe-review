@@ -17,7 +17,7 @@
 | CI | Current GitHub CI status. | Analyzer correctness proof. |
 | `unsafe-review` | Numeric open static review gap count. | Safety or unsafety status. |
 | `unsafe-review+` | Numeric evidence-quality count: missing-or-weak evidence findings. | Miri-clean or UB-free status. |
-| VS Code planned | No published VS Marketplace listing yet (saved-bundle viewer MVP exists; publication pending). | Published VS Marketplace extension. |
+| VS Code extension MVP in repo | No published VS Marketplace listing yet (saved-bundle viewer MVP exists; publication pending). | Published VS Marketplace extension. |
 | Open VSX planned | No published Open VSX listing yet (saved-bundle viewer MVP exists; publication pending). | Published Open VSX extension. |
 | GitHub release | Latest published GitHub release tag. | crates.io availability or release quality proof. |
 | crates.io downloads | Public crates.io download count. | Adoption quality or safety proof. |
@@ -36,7 +36,8 @@ renderer and covered by repository checks.
 - Verify core badge rendering: `cargo test -p unsafe-review-core badge_json --locked`
 - Verify badge behavior: `cargo test -p unsafe-review --test e2e repo_inventory_and_badges_count_open_gaps_without_safety_claim --locked`
 - Verify public endpoint allowlist: `cargo test -p xtask generated_artifact_detector_is_narrow --locked`
-- Verify checked-in endpoints match the current repo projection: `cargo test -p xtask public_badge_endpoints_match_generated_repo_projection --locked`
+- Verify the badge freshness contract with tiny real-repository fixtures: `cargo test -p xtask public_badge_endpoints_match_generated_repo_projection --locked`
+- Verify checked-in endpoints match the full current repo projection: `cargo run --locked -p xtask -- check-public-surfaces` (also mandatory in `check-policy` / `check-pr`)
 - Run the repository gate: `cargo run --locked -p xtask -- check-pr`
 
 Endpoint badges may appear in README rows only when `badges/unsafe-review.json`

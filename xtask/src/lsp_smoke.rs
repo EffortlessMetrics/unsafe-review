@@ -15,8 +15,9 @@ const CODE_ACTION_ID: u64 = 4;
 const PACKET_ID: u64 = 5;
 const WITNESS_ROUTE_ID: u64 = 6;
 const WITNESS_COMMAND_ID: u64 = 7;
-// `lsp-smoke` starts the CLI through Cargo so it works from a clean checkout;
-// allow the first workspace build to finish before timing out the protocol.
+// `lsp-smoke` builds the CLI once outside the protocol waits so a cold
+// target directory cannot consume the per-message timeout below; the waits
+// then measure the live server only.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) fn run(workspace_root: &Path) -> Result<(), String> {
@@ -28,17 +29,25 @@ pub(crate) fn run(workspace_root: &Path) -> Result<(), String> {
         ));
     }
 
-    let mut child = Command::new("cargo")
+    let exe = format!("cargo-unsafe-review{}", std::env::consts::EXE_SUFFIX);
+    let build = Command::new("cargo")
         .args([
-            "run",
+            "build",
             "--locked",
             "-p",
             "unsafe-review-cli",
             "--bin",
             "cargo-unsafe-review",
-            "--",
-            "lsp",
         ])
+        .current_dir(workspace_root)
+        .status()
+        .map_err(|error| format!("failed to build live LSP server: {error}"))?;
+    if !build.success() {
+        return Err("building live LSP server failed".to_string());
+    }
+
+    let mut child = Command::new(workspace_root.join("target").join("debug").join(exe))
+        .arg("lsp")
         .current_dir(workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -380,7 +389,10 @@ fn validate_witness_command_response(response: &Value, card_id: &str) -> Result<
     Ok(())
 }
 
-fn wait_for_id(messages: &Receiver<Result<Value, String>>, id: u64) -> Result<Value, String> {
+pub(crate) fn wait_for_id(
+    messages: &Receiver<Result<Value, String>>,
+    id: u64,
+) -> Result<Value, String> {
     let deadline = Instant::now() + MESSAGE_TIMEOUT;
     loop {
         let message = receive_until(messages, deadline)?;
@@ -390,7 +402,7 @@ fn wait_for_id(messages: &Receiver<Result<Value, String>>, id: u64) -> Result<Va
     }
 }
 
-fn wait_for_method(
+pub(crate) fn wait_for_method(
     messages: &Receiver<Result<Value, String>>,
     method: &str,
 ) -> Result<Value, String> {
@@ -403,7 +415,7 @@ fn wait_for_method(
     }
 }
 
-fn receive_until(
+pub(crate) fn receive_until(
     messages: &Receiver<Result<Value, String>>,
     deadline: Instant,
 ) -> Result<Value, String> {
@@ -416,7 +428,7 @@ fn receive_until(
         .map_err(|error| format!("timed out waiting for live LSP message: {error}"))?
 }
 
-fn read_message(reader: &mut BufReader<impl Read>) -> Result<Value, String> {
+pub(crate) fn read_message(reader: &mut BufReader<impl Read>) -> Result<Value, String> {
     let mut content_length = None;
     loop {
         let mut line = String::new();
@@ -447,7 +459,7 @@ fn read_message(reader: &mut BufReader<impl Read>) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|error| format!("invalid LSP JSON message: {error}"))
 }
 
-fn write_message(writer: &mut impl Write, message: &Value) -> Result<(), String> {
+pub(crate) fn write_message(writer: &mut impl Write, message: &Value) -> Result<(), String> {
     let body =
         serde_json::to_vec(message).map_err(|error| format!("encode LSP message: {error}"))?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())
@@ -460,7 +472,7 @@ fn write_message(writer: &mut impl Write, message: &Value) -> Result<(), String>
         .map_err(|error| format!("flush LSP message: {error}"))
 }
 
-fn file_uri(path: &Path) -> Result<Uri, String> {
+pub(crate) fn file_uri(path: &Path) -> Result<Uri, String> {
     if !path.is_absolute() {
         return Err(format!(
             "LSP smoke file URI requires an absolute path: {}",

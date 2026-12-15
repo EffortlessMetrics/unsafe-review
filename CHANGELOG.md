@@ -9,54 +9,237 @@ memory safety, UB-free status, Miri-clean status, site execution, calibrated
 precision/recall, or policy readiness, and it does not run witnesses, post
 comments, edit source, or block by default.
 
+## 0.6.0 - 2026-12-14
+
+0.6.0 remains advisory static review evidence. It does not prove UB,
+memory safety, UB-free status, Miri-clean status, site execution, calibrated
+precision/recall, or policy readiness, and it does not run witnesses, post
+comments, edit source, or block by default.
+
+Covers the reviewed work after the immutable 0.5.0 cutline (`f281130e`,
+pre-publish #2250); not in the published 0.5.0 crates.
+
+- Witness actionability: adverse-verdict cards stay open with verdict-aware
+  next actions.
+  ([#2254](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2254))
+- Witness acceptance: executable adverse-receipt acceptance staged for
+  [#2248](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2248).
+  ([#2251](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2251))
+- Reach scope: non-code shapes masked from reach scope; attribute test scope
+  handled structurally.
+  ([#2255](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2255))
+- Reach wording: grammatical test-file counts in reach summaries.
+  ([#2256](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2256))
+- Evidence model: non-null guard evidence separated from pointer-live
+  discharge (delivers
+  [#2226](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2226)).
+  ([#2257](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2257))
+- Test harness: repo-signal pause wait instead of a fixed sleep.
+  ([#2253](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2253))
+- CLI reports preserve advisory and policy exit codes when a reader closes
+  the pipe. An explicit `confirm` run stops if it cannot display the command
+  before execution. Local builds refresh the recorded Git commit when a
+  branch advances.
+- Long GitHub summaries link to the full reproduction steps for the same
+  card and keep manual handoff commands usable from the reviewed root.
+- Planned review comments stay within 220 words and use each file and
+  line at most once. Skipped cards remain in the report.
+- Repository and diff scans reuse a bounded inventory of test source within
+  each request and skip partial reports when only progress is needed.
+  Linked files and directories no longer contribute static test evidence.
+  ([#2309](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2309))
+- Local review now reads staged code from the Git index, compares unstaged
+  changes against that index, and includes untracked Rust files in combined
+  worktree review. Follow-up commands for individual cards verify the original
+  change set before showing details. Policy reports use the selected ledgers.
+  Parsed operations use the enclosing function even when items share a
+  line. Operations in separate functions on the same line now retain
+  separate cards. Local filtering preserves occurrence numbers within
+  each selected file so a later method cannot inherit an earlier method's
+  suppression. A corrected owner can change the card ID across scan modes.
+  Rust callers constructing an `AnalyzeOutput` literal for a checkout should
+  set the new `local_source` field to `None`. Working comparisons disable
+  configured Git clean and process drivers and skip submodule contents.
+  Complete repository scans distinguish deleted files from ignored files.
+  Local selections and incomplete scans inherit unseen baseline entries.
+  External diff review checks missing IDs against the selected file's
+  full text. Rust callers building a `Summary` literal should set
+  `resolved_baseline_ids` or use `..Summary::default()`.
+  ([#2308](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/2308))
+- Movement: base and head movement evaluator in `first-pr`, with new and
+  resolved gaps gated on snapshot comparability and an explicit unknown bucket.
+  ([#2414](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2414),
+  [#2415](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2415),
+  [#2417](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2417),
+  [#2418](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2418))
+- Receipts: receipt imports gated on subject applicability, and live `confirm`
+  execution flows through import as unknown.
+  ([#2413](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2413),
+  [#2416](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2416))
+- Analysis: new cards for bare extern statics, file-local `static mut` uses and
+  union field reads, `is_x86_feature_detected!` guard credit for target-feature
+  callees, and clearer guard-missing and asm next actions.
+  ([#2407](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2407),
+  [#2408](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2408),
+  [#2409](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2409),
+  [#2410](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2410),
+  [#2411](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2411))
+- Projections: related tests listed in cards, SARIF and human output, witness
+  routes and actionable flags projected to editor surfaces, and only actionable
+  saved diagnostics rendered.
+  ([#2366](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2366),
+  [#2370](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2370),
+  [#2372](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2372),
+  [#2374](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2374),
+  [#2376](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2376))
+- Input: one-command staged and worktree review loop, canonical change-set and
+  environment identity commands, aperture and configuration projections, and
+  same-owner affected-seam relations for safe-Rust changes.
+  ([#2336](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2336),
+  [#2337](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2337),
+  [#2340](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2340),
+  [#2341](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2341),
+  [#2344](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2344),
+  [#2345](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2345))
+- Evidence fixes: FFI, UTF-8, `MaybeUninit` and receipt evidence credits and
+  refusals tightened so guards and receipts only count for the site they prove.
+  ([#2294](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2294),
+  [#2296](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2296),
+  [#2297](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2297),
+  [#2298](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2298),
+  [#2299](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2299),
+  [#2317](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2317))
+- Release truth: offline release-truth authority and standalone stale-claim
+  checker, 0.6 delivery inventory and cutline, and front panels reconciled to
+  the 0.5.0 release truth.
+  ([#2419](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2419),
+  [#2420](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2420),
+  [#2423](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2423))
+- CI and qualification: consolidated Windows baseline, pinned workflow lint,
+  protected-base review-owner bootstrap, and fail-closed rerun and installation
+  receipt checks.
+  ([#2429](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2429),
+  [#2438](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2438),
+  [#2396](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2396),
+  [#2436](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2436))
+- Evidence coverage: test-reach coverage now credits owner and external reach
+  states, and a plain `SAFETY:` comment no longer discharges a documented
+  target-feature contract.
+  ([#2455](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2455))
+- Receipt identity: witness receipts carry subject binding, execution terminal
+  status and structured invocation identity, and `confirm` names the receipt
+  discovery directory when `--out` bypasses it.
+  ([#2265](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2265),
+  [#2266](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2266),
+  [#2267](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2267),
+  [#2270](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2270))
+- Review truthfulness: a diff that resolves to no files fails closed, related-test
+  exemplars sit behind reach counts, source-role triage counts classify cards,
+  new gaps count only exact added-line sites, and a syntax-first NonNull
+  dispatcher records a clean miss.
+  ([#2261](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2261),
+  [#2268](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2268),
+  [#2269](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2269),
+  [#2277](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2277),
+  [#2278](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2278))
+- More evidence credits: FFI return-value obligation, operation search anchored
+  on the site's own occurrence, and witness commands qualified with a test-first
+  precondition when unreached.
+  ([#2276](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2276),
+  [#2295](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2295),
+  [#2316](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2316))
+- Input and telemetry: configuration applicability projection, dereference
+  assignments treated as code, stage and fact-requirement inventory, and phase
+  latency receipts with a baseline runner.
+  ([#2339](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2339),
+  [#2342](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2342),
+  [#2343](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2343),
+  [#2322](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2322))
+- Consumer and CLI: generated init commands verified before shell, repository
+  scope preserved in generated handoffs, candidate identity bound in
+  qualification, invalid installation receipts rejected, empty unreached
+  evidence rejected, `explain` help names markdown, and `doctor` gives a next
+  step for missing witness tools.
+  ([#2350](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2350),
+  [#2352](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2352),
+  [#2353](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2353),
+  [#2354](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2354),
+  [#2355](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2355),
+  [#2358](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2358),
+  [#2362](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2362))
+- Proof and naming: self-contradictory asm options named, the obligation named
+  in the no-guard-pattern fallback, seam-batch in local proof, provisional
+  diff-scope latency budgets, and duplicate full-repo badge projections replaced
+  with a fixture contract.
+  ([#2356](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2356),
+  [#2378](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2378),
+  [#2360](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2360),
+  [#2364](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2364),
+  [#2437](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2437))
+- Cutline and qualification prep: cutline artifact and release-truth extraction
+  corrected, front-panel claims scoped, repo timeout assertion de-flaked, the
+  installed-harness row manifest added, and a frozen 5-PR seam batch recorded.
+  Workflow lint is isolated from user-global rule overrides.
+  ([#2421](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2421),
+  [#2422](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2422),
+  [#2424](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2424),
+  [#2425](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2425),
+  [#2426](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2426),
+  [#2427](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2427),
+  [#2428](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2428),
+  [#2432](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2432),
+  [#2434](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2434),
+  [#2435](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2435),
+  [#2439](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2439))
+- Local review binds to exact source snapshots: staged content is read from the
+  Git index, unstaged changes compare against that index, untracked Rust files
+  are included in combined worktree review, and follow-up commands verify the
+  original change set. Complete scans distinguish deleted from ignored files.
+  ([#2446](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2446))
+- CLI and reports: report status and build identity are preserved in debug and
+  release, mixed GitHub summaries stay within the review budget, planned
+  comments respect the word limit and use each file/line at most once, and the
+  quickstart is reproducible with CLI results preserved in pipelines.
+  ([#2447](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2447),
+  [#2449](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2449),
+  [#2451](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2451),
+  [#2452](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2452))
+- Analysis requests reuse a bounded test-source inventory and build partial
+  reports only on demand, reducing repeated repository work.
+  ([#2445](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2445))
+
 ## 0.5.0 - 2026-09-17
 
-0.5.0 remains advisory static review evidence. It does not prove UB,
-memory safety, UB-free status, Miri-clean status, site execution, calibrated
-precision/recall, or policy readiness, and it does not run witnesses, post
-comments, edit source, or block by default.
+Published to crates.io (`unsafe-review`, `unsafe-review-cli`,
+`unsafe-review-core`) from swarm cutline `f281130e` (pre-publish #2250),
+promoted through source #570/#571 with the publication receipt in source
+#572. Advisory static review evidence only; no new safety, UB-free,
+Miri-clean, site-execution, calibrated, or policy-readiness claims.
 
 ### Added
 
-- Added `--short` for human `check`, `repo`, and `pilot` output: one
-  risk-ranked line per card (highest risk first). Human output only; the
-  policy report rejects `--short`.
-  ([#2245](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2245),
-  [#2249](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2249))
-- Documented the 0/1/2 exit-code contract in `check`, `first-pr`, `pilot`,
-  and `repo` `--help`, sharing one footer helper with top-level `--help`.
-  ([#2250](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2250))
-- Expanded the `unsafe-review` facade rustdoc (product sentence, install,
-  `unsafe-review-core` pointer) for docs.rs.
-  ([#2250](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2250))
-
-### Changed
-
-- Header blocks now show slot-level missing counts alongside class counters.
-  ([#2243](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2243))
-- Next-action routes inner unsafe-fn sites to caller-contract review.
-  ([#2237](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2237))
-- Unreached witness commands are gated behind a test-first cue.
+- Analyzer evidence: `SAFETY:` doc comments count as contract evidence;
+  inner unsafe-fn sites route to caller-contract review; deref-of-`get_unchecked`
+  folds into the single `get_unchecked` card.
+  ([#2235](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2235),
+  [#2237](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2237),
+  [#2239](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2239))
+- Witness flow: unreached witness commands stay behind a test-first cue.
   ([#2241](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2241))
-- Bumped `sha2` `0.10.9` → `0.11.0`.
-  ([#2207](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2207))
-
-### Fixed
-
-- Recognized `SAFETY:` in doc comments as contract evidence.
-  ([#2235](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2235))
-- Folded deref-of-`get_unchecked` into the single `get_unchecked` card.
-  ([#2239](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2239))
-
-## 0.4.0
-
-0.4.0 remains advisory static review evidence. It does not prove UB,
-memory safety, UB-free status, Miri-clean status, site execution, calibrated
-precision/recall, or policy readiness, and it does not run witnesses, post
-comments, edit source, or block by default.
-
-### Added
-
+- Reach and output UX: `--short` risk-ranked one-line-per-card output;
+  slot-level missing counts in headers.
+  ([#2245](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2245),
+  [#2243](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2243))
+- Pre-publish cleanup, docs, tests, and UX bundle plus the 0.5.0 publication
+  receipt mirror. `--short` is rejected for the policy report; the shipped
+  selector runs through Git Bash on Windows.
+  ([#2250](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2250),
+  [#2252](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2252),
+  [#2249](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2249),
+  [#2246](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2246))
+- Receipt import for Miri, cargo-careful, sanitizers, Loom, Kani, and Crux;
+  witness-plan artifacts; opt-in `confirm <card-id> --allow-heavy` execution
+  recorded only as saved witness receipts.
 - Added top-level preview-only `init`. It prints a
   repository adoption proposal; explicit `--out` writes only the proposal JSON,
   without applying workflows or configuration. Public `v0.3.8` does not include
@@ -123,6 +306,22 @@ comments, edit source, or block by default.
   validation, including saved-LSP manifest metadata matching its `0.2` payload.
   The review-kit manifest remains schema `0.1`. Advisory; no new detection.
   ([#2131](https://github.com/EffortlessMetrics/unsafe-review-swarm/pull/2131))
+
+## 0.4.0 - 2026-09-16
+
+Published to crates.io. Advisory static review evidence only. Qualified under
+[#1925](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1925);
+publication mirrored in
+[#1879](https://github.com/EffortlessMetrics/unsafe-review-swarm/issues/1879)
+(see `docs/handoffs/2026-09-16-0.4.0-publication.md`).
+
+### Added
+
+- Baseline and suppression matching.
+- No-new-debt mode.
+- Repo inventory hardening.
+- Badge output hardening.
+- Outcome comparison.
 
 ## 0.3.8 - 2026-06-18
 

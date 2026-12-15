@@ -35,7 +35,7 @@
         "discharge": {
           "present": false,
           "state": "missing",
-          "summary": "No obligation-specific guard code was detected"
+          "summary": "No obligation-specific guard code was detected for the `global-state` obligation (no guard pattern is recognized for this obligation)"
         },
         "reach": {
           "present": false,
@@ -56,17 +56,18 @@
     "witness_routes": [
       {
         "kind": "loom",
-        "reason": "Concurrency or shared-mutable-state hazard; interleaving model is a better first witness than Miri alone",
+        "reason": "Concurrency or shared-mutable-state hazard; interleaving model is a better first witness than Miri alone. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "cargo test GLOBAL_COUNT_loom -- --nocapture",
         "required": false
       },
       {
         "kind": "shuttle",
-        "reason": "Shuttle can explore scheduler interleavings for focused concurrency invariants",
+        "reason": "Shuttle can explore scheduler interleavings for focused concurrency invariants. No test currently reaches this site: add a reaching test first, since a filter matching zero tests passes without executing anything.",
         "command": "cargo test GLOBAL_COUNT_shuttle -- --nocapture",
         "required": false
       }
     ],
+    "related_tests": [],
     "missing": [
       "Missing visible local guard for inferred safety obligations",
       "No related test path was found by static search",
